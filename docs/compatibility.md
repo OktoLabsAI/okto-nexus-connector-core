@@ -1,7 +1,7 @@
 # Version and platform compatibility
 
-Current package version `0.0.16` adds trusted-host owner and Codex thread metadata
-observations. Native terminal presentation requires separate transport and
+Current package version `0.0.17` shows the delivery body in the native Pi renderer.
+Version `0.0.16` added trusted-host owner and Codex thread metadata observations. Native terminal presentation requires separate transport and
 adapter qualification. Core and R4 protocol revisions remain unchanged.
 
 Linux guardians persist a private completion
