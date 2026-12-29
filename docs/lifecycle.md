@@ -155,6 +155,10 @@ WAL. Event maintenance prioritizes the pressured session, then its
 Server/executor. Critical events bypass this maintenance delay. A busy reader
 or insufficient eligible data can still result in `JOURNAL_FULL`.
 
+New work stops at 80 percent of the event quota, so that running work can
+finish. Before Core refuses new work for this reason, it compacts acknowledged
+events in a few bounded passes and checks the quota again.
+
 `CoreError` fields are machine-readable. Common codes include
 `BINDING_NOT_AUTHORIZED`, `AGENT_REVOKED`, `STALE_GENERATION`, `PROFILE_DRIFT`,
 `RECONNECT_BUSY`, `REVOKE_BUSY`, `CAPACITY_EXCEEDED`, `SESSION_CONFLICT`,

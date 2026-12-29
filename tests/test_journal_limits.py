@@ -104,6 +104,64 @@ def test_eighty_percent_event_usage_blocks_new_work_but_not_control(tmp_path):
     asyncio.run(run())
 
 
+def usage(journal, table="journal_usage"):
+    return journal._run_sync(lambda db: db.execute(
+        f"SELECT COALESCE(SUM(event_rows),0) FROM {table}").fetchone()[0])
+
+
+@pytest.mark.parametrize("scope", ["total", "server", "session", "bytes"])
+def test_acknowledged_events_never_block_new_work(tmp_path, scope):
+    async def run():
+        size = len(SQLiteJournal._event_body(event(sequence=1)))
+        limits = {
+            "total": dict(total_event_rows=10, reserved_event_rows=1),
+            "server": dict(server_event_rows=10, server_reserved_rows=1),
+            "session": dict(session_event_rows=10, session_reserved_rows=1),
+            "bytes": dict(session_event_bytes=size * 20, session_reserved_bytes=size),
+        }[scope]
+        journal = SQLiteJournal(tmp_path / "journal.db", limits=JournalLimits(**limits))
+        cursor = EventCursor("srv", "exe", "session", "epoch")
+        # A long conversation: every turn is delivered and acknowledged.
+        for turn in range(12):
+            _, fresh = await journal.admit(
+                OperationKey("srv", "exe", f"turn-{turn}"), "h", "session")
+            assert fresh
+            for _ in range(3):
+                last = await journal.record_event(event())
+            await journal.acknowledge_events(cursor, last.sequence)
+        assert last.sequence == 36
+        journal.close()
+
+    asyncio.run(run())
+
+
+def test_admission_frees_only_acknowledged_events_and_only_under_pressure(tmp_path):
+    async def run():
+        limits = JournalLimits(session_event_rows=10, session_reserved_rows=1)
+        journal = SQLiteJournal(tmp_path / "journal.db", limits=limits)
+        cursor = EventCursor("srv", "exe", "session", "epoch")
+        for _ in range(7):
+            await journal.record_event(event())
+        await journal.acknowledge_events(cursor, 2)
+        await journal.admit(OperationKey("srv", "exe", "below"), "h", "session")
+        assert usage(journal) == 7
+        await journal.record_event(event())
+        await journal.admit(OperationKey("srv", "exe", "pressure"), "h", "session")
+        assert usage(journal) == usage(journal, "session_usage") == 6
+        for _ in range(2):
+            await journal.record_event(event())
+        # Nothing else is acknowledged, so new work stops and nothing is lost.
+        with pytest.raises(CoreError, match="JOURNAL_FULL") as denied:
+            await journal.admit(OperationKey("srv", "exe", "refused"), "h", "session")
+        assert denied.value.retry_safe and not denied.value.possible_effect
+        assert usage(journal) == 8
+        assert [item.sequence async for item in journal.events(
+            EventCursor("srv", "exe", "session", "epoch", 2))] == list(range(3, 11))
+        journal.close()
+
+    asyncio.run(run())
+
+
 def test_byte_budget_and_conflict_do_not_spend_reserved_capacity(tmp_path):
     async def run():
         sample = event(sequence=1)
