@@ -89,6 +89,7 @@ _CRITICAL_EVENT_CATEGORIES = frozenset({
 })
 _REPLAY_PAGE_ROWS = 128
 MAX_COMPACTION_ROWS = 4096
+_ADMISSION_COMPACTION_PASSES = 4
 MAX_CLAIM_PAGE_ROWS = 4096
 _TERMINAL_STAGES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 _STAGE_TRANSITIONS = {
@@ -1023,6 +1024,49 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             except sqlite3.Error:
                 pass
 
+    def _event_admission_blocked(self, db, key: OperationKey,
+                                 session_id: str) -> bool:
+        """New work stops at 80% of any event quota that it would use."""
+        usage = db.execute(
+            "SELECT event_bytes,event_rows FROM journal_usage WHERE singleton=1"
+        ).fetchone()
+        server_usage = db.execute(
+            "SELECT event_bytes,event_rows FROM server_usage WHERE server_id=? AND executor_id=?",
+            (key.server_id, key.executor_id)).fetchone() or (0, 0)
+        session_usage = db.execute(
+            "SELECT event_bytes,event_rows FROM session_usage WHERE server_id=? AND executor_id=? AND session_id=?",
+            (key.server_id, key.executor_id, session_id)).fetchone() or (0, 0)
+        return (
+            usage[0] * 5 >= self.limits.total_event_bytes * 4 or
+            usage[1] * 5 >= self.limits.total_event_rows * 4 or
+            server_usage[0] * 5 >= self.limits.server_event_bytes * 4 or
+            server_usage[1] * 5 >= self.limits.server_event_rows * 4 or
+            session_usage[0] * 5 >= self.limits.session_event_bytes * 4 or
+            session_usage[1] * 5 >= self.limits.session_event_rows * 4)
+
+    def _recover_event_quota(self, db, key: OperationKey,
+                             session_id: str) -> None:
+        """Free ACKed events, so that delivered history never blocks new work.
+
+        The passes are bounded. A refused admission is retry-safe, and the next
+        one continues from here.
+        """
+        for _ in range(_ADMISSION_COMPACTION_PASSES):
+            if not self._event_admission_blocked(db, key, session_id):
+                return
+            try:
+                rows, _ = self._compact_acked_locked(
+                    db, MAX_COMPACTION_ROWS, priority_session=(
+                        key.server_id, key.executor_id, session_id))
+            except sqlite3.Error as exc:
+                if _sqlite_full(exc):
+                    raise CoreError("JOURNAL_FULL", "admission",
+                                    retry_safe=True,
+                                    operation_id=key.operation_id) from exc
+                raise
+            if not rows:
+                return
+
     def _receipt(self, row: tuple | None) -> OperationReceipt | None:
         if row is None:
             return None
@@ -1105,6 +1149,7 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             # under pressure. A second read inside the write transaction still
             # fences cross-process races before any new admission.
             if not critical and self._get(db, key) is None:
+                self._recover_event_quota(db, key, session_id)
                 self._recover_normal_storage(db, 
                     admission_bytes, stage="admission", operation_id=key.operation_id)
             db.execute("BEGIN IMMEDIATE")
@@ -1133,15 +1178,6 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
                 self._require_storage_capacity(db, 
                     admission_bytes, critical=critical, stage="admission",
                     operation_id=key.operation_id)
-                usage = db.execute(
-                    "SELECT event_bytes,event_rows FROM journal_usage WHERE singleton=1"
-                ).fetchone()
-                server_usage = db.execute(
-                    "SELECT event_bytes,event_rows FROM server_usage WHERE server_id=? AND executor_id=?",
-                    (key.server_id, key.executor_id)).fetchone() or (0, 0)
-                session_usage = db.execute(
-                    "SELECT event_bytes,event_rows FROM session_usage WHERE server_id=? AND executor_id=? AND session_id=?",
-                    (key.server_id, key.executor_id, session_id)).fetchone() or (0, 0)
                 operation_count = db.execute(
                     "SELECT operation_rows FROM operation_usage WHERE singleton=1"
                 ).fetchone()[0]
@@ -1168,13 +1204,8 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
                 if (operation_count >= max_operations or
                     server_operation_count >= max_server_operations or
                     session_operation_count >= max_session_operations or
-                    (not critical and (
-                        usage[0] * 5 >= self.limits.total_event_bytes * 4 or
-                        usage[1] * 5 >= self.limits.total_event_rows * 4 or
-                        server_usage[0] * 5 >= self.limits.server_event_bytes * 4 or
-                        server_usage[1] * 5 >= self.limits.server_event_rows * 4 or
-                        session_usage[0] * 5 >= self.limits.session_event_bytes * 4 or
-                        session_usage[1] * 5 >= self.limits.session_event_rows * 4))):
+                    (not critical and
+                     self._event_admission_blocked(db, key, session_id))):
                     raise CoreError("JOURNAL_FULL", "admission", retry_safe=True,
                                     operation_id=key.operation_id)
                 if claim_session:
