@@ -4,12 +4,61 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from nexus_connector_core.native.adapter_types import HarnessCommand, NativeAdapterError
+from nexus_connector_core import CoreError, InstallationCandidate, pi_extension_resource
+from nexus_connector_core.native.adapter_types import (
+    STATUS_RUNNING, HarnessCommand, HarnessSession, NativeAdapterError,
+    RuntimeCommandNotSent, RuntimeCommandRejected,
+)
+from nexus_connector_core.native.adapters.compatibility import qualified_build
 from nexus_connector_core.native.adapters.pi import PiRpcConnector, _PiTransport
+
+
+def test_pi_presentation_state_requires_the_exact_correlated_owner():
+    connector = PiRpcConnector(command=("pi", "--mode", "rpc"))
+    session = HarnessSession("owned", "pi", "agent", STATUS_RUNNING, connector.capabilities, "start")
+    connector._session_id = session.session_id
+    connector._compatibility_report = {"native_version": "0.87.1"}
+    transport = Mock(spec_set=["is_alive", "request", "_response_ids_required"])
+    connector._transport = transport
+    transport.is_alive.return_value = True
+    transport._response_ids_required = True
+    state = {"sessionId": "owned", "isStreaming": True, "isCompacting": False,
+             "pendingMessageCount": 2, "sessionFile": "private", "model": "private"}
+    transport.request.return_value = {"success": True, "data": state}
+
+    assert connector.read_owned_pi_state(session) == {
+        "native_session_id": "owned", "is_streaming": True,
+        "is_compacting": False, "pending_message_count": 2,
+    }
+    transport.request.assert_called_once_with("get_state", {}, timeout_s=5.0)
+    for change in ({"sessionId": "sibling"}, {"isCompacting": None}, {"isStreaming": 1},
+                   {"pendingMessageCount": True}, {"pendingMessageCount": -1},
+                   {"pendingMessageCount": 2**31}):
+        transport.request.return_value = {"success": True, "data": state | change}
+        with pytest.raises(NativeAdapterError, match="selected session"):
+            connector.read_owned_pi_state(session)
+
+    transport.request.return_value = {"success": True, "data": state}
+    transport.is_alive.side_effect = [True, False]
+    with pytest.raises(NativeAdapterError, match="owner changed"):
+        connector.read_owned_pi_state(session)
+    transport.is_alive.side_effect = None
+    transport.request.reset_mock()
+    transport._response_ids_required = False
+    with pytest.raises(NativeAdapterError, match="state is unavailable"):
+        connector.read_owned_pi_state(session)
+    transport._response_ids_required = True
+    connector._compatibility_report["native_version"] = "0.85.1"
+    with pytest.raises(NativeAdapterError, match="state is unavailable"):
+        connector.read_owned_pi_state(session)
+    transport.request.assert_not_called()
 
 
 def test_pi_node_cli_default_version_command_probes_package():
@@ -19,6 +68,139 @@ def test_pi_node_cli_default_version_command_probes_package():
                                           "--version"]
     direct = PiRpcConnector(command=("pi", "--mode", "rpc"))
     assert direct._version_command == ["pi", "--version"]
+
+
+@pytest.mark.parametrize("revision", [None, 1, 2])
+def test_literal_prompt_requires_the_new_hosted_rpc_revision(revision, tmp_path):
+    connector = PiRpcConnector(command=("pi", "--mode", "rpc"), hosted_rpc=tmp_path / "host.js")
+    session = HarnessSession("owned", "pi", "agent", STATUS_RUNNING, connector.capabilities, "start")
+    connector._session_id = session.session_id
+    transport = Mock(spec_set=["is_alive", "request", "_response_ids_required", "_hosted_rpc_ready",
+                               "_hosted_rpc_revision"])
+    connector._transport = transport
+    transport.is_alive.return_value = True
+    transport._response_ids_required = True
+    transport._hosted_rpc_ready = revision is not None
+    transport._hosted_rpc_revision = revision
+    transport.request.return_value = {"type": "response", "command": "prompt", "id": "prompt-1", "success": True}
+
+    text = "/skill:fixture café  "
+    command = HarnessCommand(session.session_id, "send_turn", {"text": text, "literal": True})
+    if revision != 2:
+        with pytest.raises(RuntimeCommandNotSent, match="Literal Pi input is unavailable"):
+            connector.send(session, command)
+        transport.request.assert_not_called()
+    else:
+        connector.send(session, command)
+        fields = {"message": {"kind": "nexus_hosted_literal", "text": text}}
+        transport.request.assert_called_once_with("prompt", fields, timeout_s=connector._command_timeout_s)
+        transport.request.reset_mock()
+        transport.request.return_value |= {"success": False, "error": "Literal Pi input is unavailable."}
+        with pytest.raises(RuntimeCommandRejected) as caught:
+            connector.send(session, command)
+        assert caught.value.failure_code == "CAPABILITY_UNSUPPORTED"
+        transport.request.assert_called_once_with("prompt", fields, timeout_s=connector._command_timeout_s)
+
+    transport.request.reset_mock()
+    transport.request.return_value = {"success": True}
+    connector.send(session, HarnessCommand(session.session_id, "send_turn", {"text": text}))
+    transport.request.assert_called_once_with("prompt", {"message": text}, timeout_s=connector._command_timeout_s)
+
+
+def test_hosted_pi_capacity_requires_an_exact_idle_and_settled_session():
+    connector = PiRpcConnector(command=("pi", "--mode", "rpc"))
+    session = HarnessSession("owned", "pi", "agent", STATUS_RUNNING, connector.capabilities, "start")
+    connector._session_id = session.session_id
+    connector._compatibility_report = {"native_version": "0.87.1"}
+    transport = Mock(spec_set=["_proc", "_hosted_rpc_ready", "is_alive", "request", "_response_ids_required"])
+    connector._transport = transport
+    transport._proc.poll.return_value = None
+    transport._hosted_rpc_ready = True
+    transport.is_alive.return_value = True
+    transport._response_ids_required = True
+    idle = {"sessionId": "owned", "isStreaming": False, "isCompacting": False, "pendingMessageCount": 0}
+    process = {"stop_observed": False, "exit_code": None}
+
+    transport.request.return_value = {"success": True, "data": idle}
+    assert connector.observe_lifecycle(session) == process | {"turn_state": "IDLE"}
+    connector._awaiting_settle_generation = 1
+    assert connector.observe_lifecycle(session) == process | {"turn_state": "BUSY"}
+    connector._awaiting_settle_generation = None
+
+    for busy in ({"isStreaming": True}, {"isCompacting": True}, {"pendingMessageCount": 1}):
+        transport.request.return_value = {"success": True, "data": idle | busy}
+        assert connector.observe_lifecycle(session) == process | {"turn_state": "BUSY"}
+
+    transport.request.return_value = {"success": True, "data": idle | {"sessionId": "sibling"}}
+    assert connector.observe_lifecycle(session) == process
+    transport.request.reset_mock()
+    transport._hosted_rpc_ready = False
+    assert connector.observe_lifecycle(session) == process
+    transport._hosted_rpc_ready = True
+    transport._proc.poll.return_value = 0
+    assert connector.observe_lifecycle(session) == {"stop_observed": True, "exit_code": 0}
+    transport.request.assert_not_called()
+
+
+def test_hosted_pi_rejects_a_stock_peer_that_cannot_prove_the_owner(tmp_path):
+    peer = Path(__file__).parent / "fixtures" / "pi_rpc_ids_peer.py"
+    connector = PiRpcConnector(
+        command=(sys.executable, "selected-pi-entry.js", "--mode", "rpc"), hosted_rpc=peer,
+        version_command=(sys.executable, "-c", "print('0.87.1')"),
+        cwd=str(tmp_path), handshake_timeout_s=5, command_timeout_s=5,
+    )
+    try:
+        argv = connector._build_argv("session")
+        assert argv == [sys.executable, str(peer), "selected-pi-entry.js", "--mode", "rpc", "--session-id", "session"]
+        with pytest.raises(NativeAdapterError, match="hosted RPC did not confirm"):
+            connector.start(owning_agent_id="agent")
+        assert not connector._transport.is_alive()
+    finally:
+        connector.close()
+
+
+@pytest.mark.parametrize(("platform", "node", "pi_build", "node_build"), [
+    ("win32", "node.exe",
+     "sha256:caf8bfad84ea26a7c8eaee06e0cde3dd7e34ef05e00dbebc348dfb3f22de487b",
+     "sha256:3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5"),
+    ("linux", "node",
+     "sha256:80f7f9c0350b08ad8ed9c2ef368c17309b69a9bbcb07fff199b4267a9e27e132",
+     "sha256:d1de76d8edf2fededf6f8b30d244e2c0529ac607923a018283b77e9c74bd932c"),
+])
+def test_hosted_pi_requires_the_selected_reviewed_node_and_cli(monkeypatch, platform, node, pi_build,
+                                                              node_build):
+    candidate = InstallationCandidate("pi_rpc", node, "pair", "explicit", "selected",
+                                      version="0.87.1", architecture="x86_64",
+                                      launch_script="selected-pi-entry.js",
+                                      build_identity=pi_build)
+    argv = (candidate.executable, candidate.launch_script, "--mode", "rpc")
+    monkeypatch.setattr(pi_extension_resource, "sys", SimpleNamespace(platform=platform))
+    observed = Mock(return_value=node_build)
+    monkeypatch.setattr(pi_extension_resource, "fingerprint", observed)
+    qualify = pi_extension_resource.qualify_pi_hosted_rpc
+    proof = ("pi", candidate.version, platform, candidate.architecture, candidate.fingerprint)
+    assert qualified_build(*proof, build_identity=pi_build)
+    assert qualified_build(*proof, build_identity=pi_build, control=True)
+    assert qualify(argv, candidate).name == "hosted_rpc.js"
+    observed.assert_called_once_with(Path(candidate.executable))
+    observed.reset_mock()
+    for command, selected in ((argv, replace(candidate, launch_script="other.js")),
+                              (argv, replace(candidate, build_identity=None)),
+                              (argv, replace(candidate, build_identity="sha256:" + "a" * 64)),
+                              (argv, replace(candidate, version="0.87.2")),
+                              (argv, replace(candidate, architecture="aarch64")),
+                              (argv[:2] + ("--mode", "json"), candidate)):
+        with pytest.raises(CoreError, match="CAPABILITY_UNSUPPORTED") as refused:
+            qualify(command, selected)
+        assert refused.value.retry_safe
+        assert not refused.value.possible_effect
+    observed.assert_not_called()
+    observed.return_value = "sha256:different"
+    with pytest.raises(CoreError, match="CAPABILITY_UNSUPPORTED"):
+        qualify(argv, candidate)
+    monkeypatch.setattr(pi_extension_resource, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(CoreError, match="CAPABILITY_UNSUPPORTED"):
+        qualify(argv, candidate)
 
 
 @pytest.mark.parametrize("verb", ["steer", "abort"])

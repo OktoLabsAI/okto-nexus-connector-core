@@ -212,6 +212,8 @@ def main():
 
         if method == "initialize":
             write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"userAgent": "okto-nexus/0.156.1"}})
+        elif method == "account/read":
+            write_msg({"id": req_id, "result": {"requiresOpenaiAuth": True, "account": {"type": "apiKey"}}})
         elif method == "thread/start":
             thread_id = next_thread_id()
             if params.get("_early_notify"):
@@ -1437,9 +1439,9 @@ def test_events_stays_live_after_a_failed_start_is_followed_by_a_successful_retr
 
     Uses ONE script, invoked TWICE by the SAME connector instance (its
     ``command`` is fixed at construction - a real retry re-spawns the exact
-    same argv): a marker file on disk makes the FIRST invocation hang (never
-    answers ``initialize``, so the handshake times out and ``start()`` #1
-    raises) and the SECOND invocation behave like a minimal, real app-server
+    same argv): a marker file makes the FIRST invocation exit after reading
+    ``initialize`` (so the handshake fails and ``start()`` #1 raises) and
+    the SECOND invocation behaves like a minimal app-server
     (answers ``initialize`` and ``thread/start``, so ``start()`` #2
     succeeds) - the same "flip behaviour via a stateful marker" shape used
     throughout this file's fakes, applied across two separate process
@@ -1448,12 +1450,12 @@ def test_events_stays_live_after_a_failed_start_is_followed_by_a_successful_retr
     marker = tmp_path / "spawned_once.marker"
     script = tmp_path / "flaky_then_ok.py"
     script.write_text(
-        "import json, os, sys, time\n"
+        "import json, os, sys\n"
         f"marker = {str(marker)!r}\n"
         "if not os.path.exists(marker):\n"
         "    open(marker, 'w').close()\n"
         "    sys.stdin.readline()\n"  # consume `initialize` without answering
-        "    time.sleep(30)\n"
+        "    sys.exit(0)\n"
         "else:\n"
         "    for raw in sys.stdin:\n"
         "        line = raw.strip()\n"
@@ -1463,6 +1465,8 @@ def test_events_stays_live_after_a_failed_start_is_followed_by_a_successful_retr
         "        if msg.get('method') == 'initialize':\n"
         "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}) + chr(10))\n"
         "            sys.stdout.flush()\n"
+        "        elif msg.get('method') == 'account/read':\n"
+        "            print(json.dumps({'id':msg['id'],'result':{'requiresOpenaiAuth':False,'account':None}}),flush=True)\n"
         "        elif msg.get('method') == 'thread/start':\n"
         "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'thread': {'id': 'th_retry'}}}) + chr(10))\n"
         "            sys.stdout.flush()\n",
@@ -1470,12 +1474,12 @@ def test_events_stays_live_after_a_failed_start_is_followed_by_a_successful_retr
     )
     conn = CodexAppServerConnector(
         command=[sys.executable, str(script)],
-        handshake_timeout_s=0.3,
     )
     t: threading.Thread | None = None
     try:
         with pytest.raises(NativeAdapterError):
-            conn.start(owning_agent_id="nxs_agent")  # spawn #1: hangs, times out, sets _closed_event
+            conn.start(owning_agent_id="nxs_agent")  # spawn #1: exits during the handshake
+        assert marker.is_file()
 
         session = conn.start(owning_agent_id="nxs_agent")  # spawn #2 (retry): succeeds
         assert session.session_id

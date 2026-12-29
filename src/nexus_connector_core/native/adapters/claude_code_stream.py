@@ -133,6 +133,9 @@ from ..framing import FrameLimitExceeded, MAX_FRAME_CHARS, protocol_lines, stder
 from ...protocol import strict_json
 from ..event_buffers import NativeEventHistory, subscribe, stop_overflowed_process
 from ..delta_batches import coalesce_claude_delta
+from ..claude_history_identity import CLAUDE_HISTORY_IDENTITY, claude_session_uuid
+from ..claude_chat_facts import CLAUDE_STREAM_CHAT_EVENT, MAX_CLAUDE_CHAT_BYTES, is_claude_tool_use_id
+from ..claude_saved_history import ClaudeSavedHistory, observe_claude_saved_history
 
 from ..legacy_environment import child_environment
 from .compatibility import claude_version_observation
@@ -143,7 +146,8 @@ import queue
 import subprocess
 import threading
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..adapter_types import utc_now_iso
@@ -157,7 +161,7 @@ from ..adapter_types import (
     new_harness_session_id,
 )
 from ..adapter_types import ErrorCode, NativeAdapterError
-from ..adapter_types import RuntimeCommandNotSent
+from ..adapter_types import ReplacementNotSentAfterInterrupt, RuntimeCommandNotSent
 
 __all__ = ["ClaudeCodeStreamConnector"]
 
@@ -213,6 +217,28 @@ _EVENTS_POLL_S = 1.0
 #: child stopped reading - a real hang, not a transient race - and this
 #: connector must say so rather than silently join the wait.
 _WRITE_LOCK_TIMEOUT_S = 10.0
+
+
+@dataclass(slots=True)
+class _PendingTurn:
+    operation_id: str | None
+    interrupted: bool = False
+    started_session_uuid: str | None = None
+    chat_parents: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _ReviewedInterrupt:
+    request_id: str
+    turn: _PendingTurn
+    finished: threading.Event = field(default_factory=threading.Event)
+    acknowledged: bool | None = None
+    interrupted: bool | None = None
+
+    def notify(self) -> None:
+        if (self.acknowledged is False or self.interrupted is False or
+                (self.acknowledged is True and self.interrupted is True)):
+            self.finished.set()
 
 
 class ClaudeCodeStreamConnector:
@@ -271,6 +297,7 @@ class ClaudeCodeStreamConnector:
         self._cwd = cwd
         self._env = dict(env) if env is not None else None
         self.native_approvals_enabled = False
+        self.claude_read_approval = False
         self._approval_requests = {}
         self._approval_generation = 0
         self._approval_turn_active = False
@@ -312,8 +339,7 @@ class ClaudeCodeStreamConnector:
         self._state_lock = threading.Lock()
         self._pending_admissions = 0
         # Guarded by _state_lock. ``_pending_turns`` is a FIFO of one entry
-        # per queued-but-not-yet-resulted turn (each entry: was THIS turn
-        # interrupted by us). A plain "the current turn" boolean is not
+        # per queued-but-not-yet-resulted turn. A plain "the current turn" boolean is not
         # enough here: ``steer`` can interrupt an in-flight turn and queue
         # its replacement in the SAME call, before the interrupted turn's
         # own belated ``result`` has been read off stdout by the reader
@@ -329,8 +355,13 @@ class ClaudeCodeStreamConnector:
         # the two ends must agree on which end "the turn being
         # interrupted" lives at.
         self._turn_in_flight = False
-        self._pending_turns: deque[bool] = deque()
+        self._pending_turns: deque[_PendingTurn] = deque()
+        self._history_session_uuid: str | None = None
+        self._history_operation_id: str | None = None
+        self._history_state_home: str | None = None
+        self._history_identity_conflict = False
         self._interrupt_request_counter = 0
+        self._reviewed_interrupt: _ReviewedInterrupt | None = None
         # Set by the stdout reader thread the moment the HEAD turn's
         # (`_pending_turns[0]`) generation is observed to have started;
         # cleared by `_send_turn`/`_steer` ONLY when the turn being queued
@@ -347,8 +378,8 @@ class ClaudeCodeStreamConnector:
         # queue has nothing to do with whether the HEAD is generating),
         # silently defeating a subsequent interrupt - see
         # test_ordinary_send_turn_while_generating_does_not_desync_the_generating_flag.
-        # threading.Event is the cross-thread-safe primitive for this
-        # single boolean flag (no separate lock needed for it).
+        # Read and update the flag with the FIFO under _state_lock so the
+        # reviewed operation cannot be matched against a different head.
         self._turn_generating = threading.Event()
 
         self._stderr_tail: list[str] = []
@@ -404,6 +435,7 @@ class ClaudeCodeStreamConnector:
                 errors="replace",
             )
             self._proc = proc
+            self._history_state_home = spawn_env.get("CLAUDE_CONFIG_DIR")
             record_owned_process_birth(
                 proc, getattr(self, "_process_birth_observer", None))
             session = HarnessSession(
@@ -468,6 +500,32 @@ class ClaudeCodeStreamConnector:
         finally:
             self._initialize_probe = None
 
+    def read_current_owned_saved_history(self, session: HarnessSession) -> ClaudeSavedHistory | None:
+        with self._state_lock:
+            session_uuid, operation_id = self._history_session_uuid, self._history_operation_id
+        if session_uuid is None or operation_id is None:
+            return None
+        return self.read_owned_saved_history(session, session_uuid, operation_id)
+
+    def read_owned_saved_history(self, session: HarnessSession, session_uuid: str,
+                                 operation_id: str) -> ClaudeSavedHistory | None:
+        """Observe a settled, corroborated conversation from this exact stream."""
+        def current():
+            return (self._session is session and self._proc is not None and self._proc.poll() is None
+                    and not self._termination_requested.is_set() and not self._closed_event.is_set()
+                    and not self._pending_turns and not self._pending_admissions
+                    and not self._history_identity_conflict and self._history_session_uuid == session_uuid
+                    and self._history_operation_id == operation_id
+                    and session.compatibility_report.get("native_version") == "2.1.328")
+
+        with self._state_lock:
+            if not current() or not self._history_state_home or not self._cwd:
+                return None
+            home, cwd = self._history_state_home, self._cwd
+        evidence = observe_claude_saved_history(home, session_uuid, cwd)
+        with self._state_lock:
+            return evidence if current() else None
+
     def send(self, session: HarnessSession, command: HarnessCommand) -> None:
         if self._proc is None or self._session is None:
             raise NativeAdapterError(
@@ -528,25 +586,21 @@ class ClaudeCodeStreamConnector:
     # ------------------------------------------------------------------ #
     def _send_turn(self, command: HarnessCommand) -> None:
         content = self._require_content(command)
-        with self._state_lock:
-            self._check_turn_capacity()
-            becomes_head = not self._pending_turns
-            self._turn_in_flight = True
-            self._pending_turns.append(False)
-        # `_turn_generating` tracks whether the HEAD turn (the one actually
-        # running right now, `_pending_turns[0]`) has started producing
-        # output - it is what `_interrupt()`/`_steer()` read to decide
-        # whether a real `control_request` is safe to forward. Only clear
-        # it when THIS turn becomes the new head (the queue was empty, so
-        # nothing was generating before it): an ORDINARY second `send_turn`
-        # issued while turn 1 is still generating merely appends a TAIL
-        # entry behind it and must never touch the head's own generating
-        # signal - doing so unconditionally used to silently desync it and
-        # defeat a subsequent interrupt (see
-        # test_ordinary_send_turn_while_generating_does_not_desync_the_generating_flag).
-        if becomes_head:
+
+        def reserve_turn() -> None:
+            with self._state_lock:
+                self._check_turn_capacity()
+                self._append_pending_turn(command.operation_id)
+
+        self._write_json({"type": "user", "message": {"role": "user", "content": content}},
+                         before_write=reserve_turn)
+
+    def _append_pending_turn(self, operation_id: str | None) -> None:
+        """Caller holds the state lock. A tail must not clear the head's state."""
+        if not self._pending_turns:
             self._turn_generating.clear()
-        self._write_json({"type": "user", "message": {"role": "user", "content": content}})
+        self._pending_turns.append(_PendingTurn(operation_id))
+        self._turn_in_flight = True
 
     def _steer(self, command: HarnessCommand) -> None:
         # Reserve before interrupting: a refused replacement must not alter the
@@ -568,81 +622,105 @@ class ClaudeCodeStreamConnector:
                 {"reason": "pending_turn_capacity", "limit": 32, "not_sent": True})
 
     def _steer_reserved(self, command: HarnessCommand) -> None:
-        """Redirect the session, earning ``steer_timing=IMMEDIATE``.
-
-        Interrupts the in-flight turn (if any and if it is SAFE to - see the
-        module docstring) and immediately queues the new content as the next
-        turn. On a connector with no turn in flight this is identical to
-        :meth:`_send_turn`.
-        """
         content = self._require_content(command)
         with self._state_lock:
-            in_flight = self._turn_in_flight
-        if in_flight:
-            if not self._turn_generating.is_set():
-                raise RuntimeCommandNotSent(
-                    "Claude turn is still requesting; immediate steer is unsafe"
-                )
-            self._request_interrupt()
-        with self._state_lock:
-            # `in_flight` (captured above, BEFORE this append) tells us
-            # whether a head entry already existed: if it did, this new
-            # entry becomes a TAIL entry and must never touch
-            # `_turn_generating` (which tracks the HEAD's own generating
-            # state - see `_send_turn`'s docstring for the desync this
-            # unconditional-clear bug used to cause). If nothing was in
-            # flight, this new entry becomes the head itself, so clearing
-            # is correct.
-            becomes_head = not in_flight
-            self._turn_in_flight = True
-            # A fresh, un-interrupted entry for the NEW turn being queued
-            # here, appended at the TAIL - never touch the interrupted
-            # turn's own entry (at the HEAD, index 0) the `_request_
-            # interrupt()` call above may have just marked; that entry is
-            # still waiting for its own belated `result` and must keep its
-            # `True` flag until `_handle_result` pops it from the front (see
-            # `_pending_turns`'s docstring in `__init__`).
-            self._pending_turns.append(False)
-        if becomes_head:
-            self._turn_generating.clear()
-        self._write_json({"type": "user", "message": {"role": "user", "content": content}})
+            generation = self._interrupt_generation()
+        if generation is None and command.expected_operation_id is not None:
+            raise RuntimeCommandNotSent("Claude turn finished before reorientation", code="STALE_TURN")
+
+        request_id = None
+        if generation is not None:
+            request_id = self._request_interrupt(generation, steer=command)
+
+        def reserve_replacement() -> None:
+            with self._state_lock:
+                self._append_pending_turn(command.operation_id)
+
+        try:
+            self._write_json({"type": "user", "message": {"role": "user", "content": content}},
+                             before_write=reserve_replacement)
+        except (RuntimeCommandNotSent, NativeAdapterError) as exc:
+            if request_id is None:
+                raise
+            if isinstance(exc, RuntimeCommandNotSent) or exc.details.get("not_sent") is True:
+                self._emit_steer(command, request_id, "replacement_not_sent")
+                raise ReplacementNotSentAfterInterrupt() from exc
+            self._emit_steer(command, request_id, "replacement_write_unknown")
+            raise
+        if request_id is not None:
+            self._emit_steer(command, request_id, "replacement_submitted")
+
+    def _interrupt_generation(self) -> int | None:
+        """Caller holds the state lock. The requesting phase cannot be interrupted."""
+        if not self._turn_in_flight:
+            return None
+        if not self._turn_generating.is_set():
+            raise RuntimeCommandNotSent("Claude turn is still requesting; control is unsafe")
+        return self._approval_generation
 
     def _interrupt(self) -> None:
         with self._state_lock:
-            in_flight = self._turn_in_flight
-        if not in_flight:
-            return  # nothing to interrupt; verified safe as a no-op empirically.
-        if not self._turn_generating.is_set():
-            raise RuntimeCommandNotSent(
-                "Claude turn is still requesting; interrupt is unsafe"
-            )
-        self._request_interrupt()
+            generation = self._interrupt_generation()
+        if generation is not None:
+            self._request_interrupt(generation)
 
-    def _request_interrupt(self) -> None:
+    def _request_interrupt(self, generation: int, *, steer: HarnessCommand | None = None) -> str:
         with self._state_lock:
             self._interrupt_request_counter += 1
             request_id = f"nexus-interrupt-{self._interrupt_request_counter}"
-            # Mark the turn CURRENTLY in flight - the HEAD of the FIFO, i.e.
-            # `_pending_turns[0]` - as interrupted-by-us, so the belated
-            # `result` it produces is classified `turn_completed`, not
-            # `error`, by `_handle_result`. This must be the head, not the
-            # tail: `_handle_result` always resolves oldest-first via
-            # `popleft()` (the child processes queued turns strictly FIFO),
-            # and the entry actually being interrupted right now is
-            # whichever one is currently generating - always the oldest
-            # still-unresolved entry, never a not-yet-started one queued
-            # behind it. `steer()` calls this BEFORE appending its own new
-            # turn's entry, so index 0 here is always the in-flight turn,
-            # never the steer's own not-yet-submitted replacement (fixed
-            # 2026-09-20: previously marked `[-1]`, which silently swapped
-            # this classification with an unrelated queued turn whenever
-            # more than one turn was outstanding - see
-            # test_request_interrupt_marks_the_head_pending_turn_not_the_tail).
-            if self._pending_turns:
-                self._pending_turns[0] = True
-        self._write_json(
-            {"type": "control_request", "request_id": request_id, "request": {"subtype": "interrupt"}}
-        )
+        exact = steer is not None and steer.payload.get("expected_claude_operation_id") is not None
+        review = None
+
+        def mark_interrupted_head() -> None:
+            nonlocal review
+            with self._state_lock:
+                if not self._pending_turns or (steer is not None and steer.expected_operation_id is not None
+                        and self._pending_turns[0].operation_id != steer.expected_operation_id):
+                    raise RuntimeCommandNotSent("The reviewed Claude operation changed", code="STALE_TURN")
+                if self._interrupt_generation() != generation:
+                    raise RuntimeCommandNotSent("Claude turn changed before the interrupt write", code="STALE_TURN")
+                head = self._pending_turns[0]
+                if exact:
+                    if len(self._pending_turns) != 1 or self._reviewed_interrupt is not None:
+                        raise RuntimeCommandNotSent("Claude has another pending native turn or control", code="STALE_TURN")
+                    review = self._reviewed_interrupt = _ReviewedInterrupt(request_id, head)
+                head.interrupted = True
+
+        try:
+            try:
+                self._write_json(
+                    {"type": "control_request", "request_id": request_id, "request": {"subtype": "interrupt"}},
+                    before_write=mark_interrupted_head)
+            except NativeAdapterError as exc:
+                if steer is None or exc.details.get("not_sent") is True:
+                    raise
+                # A failed write or flush may have interrupted the old turn.
+                self._emit_steer(steer, request_id, "interrupt_write_unknown")
+                self._emit_steer(steer, request_id, "replacement_not_sent")
+                raise ReplacementNotSentAfterInterrupt() from exc
+            if steer is not None:
+                self._emit_steer(steer, request_id, "interrupt_submitted")
+            if review is not None:
+                review.finished.wait(timeout=5.0)
+                with self._state_lock:
+                    confirmed = review.acknowledged is True and review.interrupted is True
+                if not confirmed:
+                    self._emit_steer(steer, request_id, "replacement_not_sent")
+                    raise ReplacementNotSentAfterInterrupt()
+                self._emit_steer(steer, request_id, "interrupt_confirmed")
+        finally:
+            with self._state_lock:
+                if review is not None and self._reviewed_interrupt is review:
+                    self._reviewed_interrupt = None
+        return request_id
+
+    def _emit_steer(self, command: HarnessCommand, request_id: str, stage: str) -> None:
+        if command.operation_id is None or command.expected_operation_id is None:
+            return
+        self._emit("tool_activity", "nexus_claude_steer", {
+            "stage": stage, "interrupt_request_id": request_id,
+            "turn_operation_id": command.expected_operation_id,
+        }, operation_id=command.operation_id, origin="nexus")
 
     def observe_lifecycle(self, session):
         return observe_owned_process(self._proc)
@@ -693,7 +771,7 @@ class ClaudeCodeStreamConnector:
             )
         return content
 
-    def _write_json(self, obj: dict[str, Any]) -> None:
+    def _write_json(self, obj: dict[str, Any], *, before_write: Callable[[], None] | None = None) -> None:
         """Serialise and write one line to the child's stdin.
 
         The write syscall itself (``proc.stdin.write`` + ``flush``) is NOT,
@@ -720,8 +798,10 @@ class ClaudeCodeStreamConnector:
                 raise NativeAdapterError(
                     ErrorCode.CONFLICT,
                     "connector has no active stdin (not started, or already ended).",
-                    {},
+                    {"not_sent": True},
                 )
+            if before_write is not None:
+                before_write()
             try:
                 proc.stdin.write(line + "\n")
                 proc.stdin.flush()
@@ -748,7 +828,7 @@ class ClaudeCodeStreamConnector:
                 ErrorCode.INTERNAL_ERROR,
                 f"could not acquire Claude Code stdin write lock within "
                 f"{_WRITE_LOCK_TIMEOUT_S}s; another write is likely stuck.",
-                {},
+                {"not_sent": True},
             )
 
     # ------------------------------------------------------------------ #
@@ -902,6 +982,12 @@ class ClaudeCodeStreamConnector:
                 probe[2].update(response)
                 probe[1].set()
                 return
+            if isinstance(response, dict):
+                with self._state_lock:
+                    review = self._reviewed_interrupt
+                    if review is not None and response.get("request_id") == review.request_id and review.acknowledged is None:
+                        review.acknowledged = response.get("subtype") == "success"
+                        review.notify()
             subtype = (obj.get("response") or {}).get("subtype")
             self._emit("tool_activity", f"control_response:{subtype}", obj)
         elif native_type == "control_request":
@@ -932,15 +1018,30 @@ class ClaudeCodeStreamConnector:
             with self._state_lock:
                 self._approval_generation += 1
                 self._approval_turn_active = bool(self._pending_turns)
+                if self._pending_turns:
+                    observed = self._observe_history_uuid(obj)
+                    if observed is not None:
+                        self._pending_turns[0].started_session_uuid = observed
             self._emit("turn_started", "system:init", obj)
         else:
             self._emit("tool_activity", f"system:{subtype}", obj)
+
+    def _observe_history_uuid(self, obj):
+        """Retain contradictions for the lifetime of this native owner."""
+        if 'session_id' not in obj:
+            return None
+        observed = claude_session_uuid(obj['session_id'])
+        if observed is None or self._history_session_uuid not in (None, observed):
+            self._history_identity_conflict = True
+            return None
+        self._history_session_uuid = observed
+        return observed
 
     def _handle_stream_event(self, obj: dict[str, Any]) -> None:
         event = obj.get("event") or {}
         etype = event.get("type")
         if etype in ("message_start", "content_block_start"):
-            self._turn_generating.set()
+            self._observe_generation()
             self._emit("tool_activity", f"stream_event:{etype}", obj)
         elif etype == "content_block_delta":
             delta = event.get("delta") or {}
@@ -958,7 +1059,7 @@ class ClaudeCodeStreamConnector:
     def _handle_assistant(self, obj: dict[str, Any]) -> None:
         # Defensive: proves generation happened even if a stream_event was
         # somehow missed, so a later interrupt is never gated open forever.
-        self._turn_generating.set()
+        self._observe_generation()
         message = obj.get("message") or {}
         text = "".join(
             block.get("text", "")
@@ -966,6 +1067,51 @@ class ClaudeCodeStreamConnector:
             if isinstance(block, dict) and block.get("type") == "text"
         )
         self._emit("output_delta", "assistant", {"final": True, "text": text, "raw": obj})
+        self._emit_chat_snapshot(obj, message)
+
+    def _emit_chat_snapshot(self, obj: dict[str, Any], message: dict[str, Any]) -> None:
+        # Claude can repeat a provider message ID for separate text blocks.
+        # The outer stream UUID identifies the individual published snapshot.
+        native = claude_session_uuid(obj.get("session_id"))
+        entry = claude_session_uuid(obj.get("uuid"))
+        parent = obj.get("parent_tool_use_id")
+        parts = message.get("content")
+        if (native is None or entry is None or "parent_tool_use_id" not in obj
+                or message.get("role") != "assistant" or message.get("error") is not None
+                or obj.get("isApiErrorMessage") is True
+                or not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts)):
+            return
+        with self._state_lock:
+            turn = self._pending_turns[0] if self._pending_turns else None
+            if (turn is None or turn.operation_id is None or turn.interrupted
+                    or self._history_identity_conflict or native != turn.started_session_uuid
+                    or (parent is not None and (not is_claude_tool_use_id(parent) or parent not in turn.chat_parents))):
+                return
+            operation = turn.operation_id
+            for part in parts:
+                if (part.get("type") == "tool_use" and part.get("name") in ("Agent", "Task")
+                        and is_claude_tool_use_id(part.get("id")) and len(turn.chat_parents) < 64):
+                    turn.chat_parents.add(part["id"])
+        texts = [part.get("text") for part in parts if part.get("type") == "text"]
+        if not texts or any(not isinstance(text, str) for text in texts):
+            return
+        body = "\n".join(texts)
+        if body:
+            self._emit("tool_activity", CLAUDE_STREAM_CHAT_EVENT,
+                       {"revision": 1, "native_session_id": native, "entry_id": entry,
+                        "parent_tool_use_id": parent, "role": "assistant",
+                        "text": body if len(body.encode("utf-8")) <= MAX_CLAUDE_CHAT_BYTES else None},
+                       operation_id=operation, origin="nexus")
+
+    def _observe_generation(self) -> None:
+        with self._state_lock:
+            if self._turn_generating.is_set():
+                return
+            self._turn_generating.set()
+            operation_id = self._pending_turns[0].operation_id if self._pending_turns else None
+        if operation_id is not None:
+            self._emit("tool_activity", "nexus_claude_generating", {"schema_version": 1},
+                       operation_id=operation_id, origin="nexus")
 
     @staticmethod
     def delivery_output(event):
@@ -993,6 +1139,7 @@ class ClaudeCodeStreamConnector:
     def _handle_result(self, obj: dict[str, Any]) -> None:
         subtype = obj.get("subtype")
         is_success = subtype == "success"
+        history_identity = None
         with self._state_lock:
             self._approval_turn_active = False
             for entry in self._approval_requests.values():
@@ -1003,15 +1150,36 @@ class ClaudeCodeStreamConnector:
             # `result` always resolves whichever turn was queued first,
             # even when `steer()` has since queued a second, still-pending
             # one behind it (see `_pending_turns`'s docstring in `__init__`).
-            interrupted = self._pending_turns.popleft() if self._pending_turns else False
+            turn = self._pending_turns.popleft() if self._pending_turns else None
+            if turn is not None:
+                observed = self._observe_history_uuid(obj)
+                if (is_success and not self._history_identity_conflict and observed is not None
+                        and turn.started_session_uuid == observed):
+                    history_identity = {'schema_version': 1, 'session_id': observed}
+            interrupted = turn.interrupted if turn is not None else False
+            review = self._reviewed_interrupt
+            if review is not None and turn is review.turn:
+                # A naturally successful result can race the interrupt write.
+                # Require the matched reply before the interrupted result.
+                # A late reply cannot turn an already published result into an interrupt.
+                interrupted = subtype == "error_during_execution" and review.acknowledged is True
+                review.interrupted = interrupted
+                review.notify()
+            self._history_operation_id = (turn.operation_id if history_identity is not None
+                                          and not interrupted and not obj.get("is_error") else None)
             self._turn_in_flight = bool(self._pending_turns)
-        self._turn_generating.clear()
+            self._turn_generating.clear()
         # A result can be the only text frame, or replace earlier deltas.
         # Publish its snapshot before the terminal fence so redaction and
         # operation correlation use the same path as assistant snapshots.
         if isinstance(obj.get("result"), str):
             self._emit("output_delta", "result:output", {"text": obj["result"], "final": True})
         payload = {**obj, "interrupted_by_connector": interrupted}
+        # This fact comes from two observations made by the owned adapter.
+        # A field sent by the native peer never supplies it on its own.
+        payload.pop(CLAUDE_HISTORY_IDENTITY, None)
+        if history_identity is not None and not interrupted:
+            payload[CLAUDE_HISTORY_IDENTITY] = history_identity
         if is_success or interrupted:
             # A result caused by THIS connector's own interrupt is a
             # successful steer/interrupt outcome, not a harness failure -
@@ -1024,13 +1192,26 @@ class ClaudeCodeStreamConnector:
     def _handle_permission_request(self, obj):
         from ..native_inputs import CLAUDE_INPUT, validate_request, claude_permission_tool_supported
         request_id, params = obj.get("request_id"), obj.get("request")
+        read = self.claude_read_approval and isinstance(params, dict) and params.get("tool_name") == "Read"
         valid = (self.native_approvals_enabled and isinstance(request_id, str) and bool(request_id)
                  and isinstance(params, dict) and params.get("subtype") == "can_use_tool"
-                 and claude_permission_tool_supported(params.get("tool_name"))
+                 and (read or claude_permission_tool_supported(params.get("tool_name")))
                  and isinstance(params.get("tool_use_id"), str) and bool(params["tool_use_id"])
                  and isinstance(params.get("input"), dict))
         encoded = json.dumps([request_id, params], sort_keys=True, separators=(",", ":"))
         valid = valid and len(encoded.encode()) <= 16384
+        read_target = None
+        if valid and read:
+            from ..claude_read_approval import review_claude_read
+            try:
+                reviewed, check = review_claude_read(self._cwd, params["input"])
+                read_target = (params["input"], check)
+                params = {"tool_name": "Read", "tool_use_id": params["tool_use_id"], "input": reviewed}
+            except (OSError, ValueError, TypeError):
+                valid = False
+        if valid and params["tool_name"] == "PowerShell":
+            command = params["input"].get("command")
+            valid = isinstance(command, str) and bool(command.strip())
         if valid and params["tool_name"] == "AskUserQuestion":
             try:
                 validate_request(CLAUDE_INPUT, params)
@@ -1051,10 +1232,12 @@ class ClaudeCodeStreamConnector:
                     "method": "control_request:can_use_tool", "request_hash": digest,
                     "params": params, "local_generation": self._approval_generation}
                 self._approval_requests[request_id] = {"request": request, "pending": True}
+                if read_target is not None:
+                    self._approval_requests[request_id]["read_target"] = read_target
         if request:
             self._emit("tool_activity", "control_request:can_use_tool", {"native_approval": request})
         else:
-            self._emit("tool_activity", "unsupported_control_request", obj)
+            self._emit("tool_activity", "unsupported_control_request", {"tool_name": "Read"} if read else obj)
             if isinstance(request_id, str):
                 self._write_json({"type": "control_response", "response": {"subtype": "error",
                     "request_id": request_id, "error": "Unsupported or stale native permission request"}})
@@ -1086,6 +1269,11 @@ class ClaudeCodeStreamConnector:
                 raise RuntimeCommandNotSent("Claude permission request no longer belongs to the active turn")
             # Use original in-memory input, never the redacted journal projection.
             original_input = entry["request"]["params"]["input"]
+            before_write = None
+            if read_target := entry.get("read_target"):
+                original_input, check = read_target
+                if decision == "accept":
+                    before_write = check
             if decision == "accept" and entry["request"]["params"]["tool_name"] == "AskUserQuestion":
                 try:
                     answer_data = response_for(entry["request"], request.get("operator_response"), approved=True)
@@ -1095,10 +1283,22 @@ class ClaudeCodeStreamConnector:
             entry["pending"] = False
             answer = ({"behavior": "allow", "updatedInput": original_input}
                       if decision == "accept" else {"behavior": "deny", "message": "Nexus operator declined this request"})
-        self._write_json({"type": "control_response", "response": {"subtype": "success",
-            "request_id": request["request_id"], "response": answer}})
+        envelope = {"type": "control_response", "response": {"subtype": "success",
+            "request_id": request["request_id"], "response": answer}}
+        if before_write is None:
+            self._write_json(envelope)
+        else:
+            from ..claude_read_approval import ClaudeReadTargetChanged
+            try:
+                self._write_json(envelope, before_write=before_write)
+            except ClaudeReadTargetChanged:
+                envelope["response"]["response"] = {"behavior": "deny",
+                    "message": "The file changed after the Claude Read request."}
+                self._write_json(envelope)
+                raise
 
-    def _emit(self, kind: str, native_event: str, payload: dict[str, Any]) -> None:
+    def _emit(self, kind: str, native_event: str, payload: dict[str, Any], *,
+              operation_id: str | None = None, origin: str = "native") -> None:
         assert self._session is not None
         event = HarnessEvent(
             session_id=self._session.session_id,
@@ -1107,6 +1307,8 @@ class ClaudeCodeStreamConnector:
             native_event=native_event,
             occurred_at=utc_now_iso(),
             payload=payload,
+            operation_id=operation_id,
+            origin=origin,
             # The assistant message repeats the complete streamed text.
             # Preserve replacement semantics through redaction and NXL.
             output_snapshot=kind == "output_delta" and native_event in {"assistant", "result:output"},

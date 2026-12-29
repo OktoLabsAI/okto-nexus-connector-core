@@ -22,6 +22,9 @@ from .models import (
     OwnedSlotPage,
     ProcessBirthEvidence,
     ProcessBirthRecord,
+    NativeSessionTarget,
+    NativeSessionOwnerProof,
+    CodexRolloutEvidence,
     ProcessBirthObservation,
     RuntimeEvent,
     EventCursor,
@@ -108,6 +111,9 @@ from .capacity_codec import (
     CAPACITY_FRAME_TYPES, CAPACITY_REQUEST_TYPES, encode_capacity_frame, decode_capacity_frame,
 )
 from .composition import create_runtime
+from .native.claude_terminal_resume import (
+    ClaudeTerminalFreshGrant, ClaudeTerminalResumeGrant, reviewed_claude_terminal_candidate,
+)
 from .catalog import (
     RuntimeDescriptor, RuntimeCatalog, get_runtime_catalog, get_runtime_connection_contract,
     CATALOG_FORMAT_VERSION,
@@ -121,6 +127,7 @@ from .installation import (
     installation_ref, resolve_installation,
 )
 from .runtime import LocalRuntimeCore
+from .drain import combine_drain_status
 from .slot_ledger import SQLiteOwnedSlotLedger
 from .executor_inventory import (
     SNAPSHOT_FORMAT_VERSION, build_executor_inventory_snapshot,
@@ -140,9 +147,11 @@ from .native.native_inputs import response_for as native_input_response
 from .targeting import get_control_targeting, validate_control_target
 from .close_operation import r4_close_operation
 
-__version__ = "0.0.13"
+__version__ = "0.0.17"
 
 __all__ = [
+    "NativeSessionTarget", "NativeSessionOwnerProof", "CodexRolloutEvidence",
+    "combine_drain_status",
     'JournalLocation', 'JournalRegistration', 'JournalLocationPage', 'JournalLocationRegistry',
     "IndependentInventoryObserver", "HarnessObservationResult", "HarnessObservation",
     "InventoryObservationBatch", "InventoryRefreshFrontier",
@@ -193,7 +202,9 @@ __all__ = [
     "OperationReceipt", "OperationKey", "SessionKey", "ClaimedSession", "SessionClaimPage", "SessionLeaseState", "OwnedSlotReservation", "OwnedSlotState", "r4_resource_release_digest", "project_r4_resource_release", "OwnedSlotPage", "ProcessBirthEvidence", "ProcessBirthRecord", "ProcessBirthObservation", "RuntimeEvent", "EventCursor", "StorageStatus", "RuntimeSnapshot", "intent_hash", "submit_frame_intent_hash",
     "InstallationCandidate", "LaunchIntent", "PreparedLaunch",
     "DiscoveryRequest", "Inventory", "OpenOperation", "TurnOperation",
-    "ControlOperation", "NativeApprovalOperation", "CloseOperation", "CodexResumeGrant", "ReconcileRequest",
+    "ControlOperation", "NativeApprovalOperation", "CloseOperation", "CodexResumeGrant", "ClaudeTerminalResumeGrant",
+    "ClaudeTerminalFreshGrant", "reviewed_claude_terminal_candidate",
+    "ReconcileRequest",
     "ReconcileReport", "ShutdownPolicy", "ShutdownReport",
     "RuntimeCore", "LocalRuntimeCore", "create_runtime", "OwnedSlotLedger",
     "RuntimeDescriptor", "RuntimeCatalog", "get_runtime_catalog", "get_runtime_connection_contract", "CATALOG_FORMAT_VERSION",

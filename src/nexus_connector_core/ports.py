@@ -5,17 +5,19 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping, Protocol
 
 from .models import (
-    CloseOperation, ControlOperation, NativeApprovalOperation, DiscoveryRequest, EventCursor,
+    CloseOperation, CodexRolloutEvidence, ControlOperation, NativeApprovalOperation, DiscoveryRequest, EventCursor,
     ExecutionContext, Inventory, LaunchIntent, OpenOperation, OperationReceipt,
     R4LeaseApplication,
     OperationKey, OwnedSlotPage, OwnedSlotReservation, OwnedSlotState, PreparedLaunch, ReconcileReport, ReconcileRequest, RuntimeEvent,
     SessionKey, SessionClaimPage, ClaimedSession, SessionLeaseState, ProcessBirthEvidence,
     ProcessBirthRecord,
-    ProcessBirthObservation,
+    ProcessBirthObservation, NativeSessionOwnerProof, NativeSessionTarget,
     RuntimeSnapshot, ShutdownPolicy, ShutdownReport, StorageStatus,
     TurnOperation,
 )
 from .lease_reducer_r4 import R4LeaseAttempt
+from .native.pi_saved_history import PiSavedHistory
+from .native.claude_saved_history import ClaudeSavedHistory
 from .process_launch import ProcessLaunchIdentity, ProcessLaunchStore
 from .capacity import CapacityRequest, CapacityAssessment, CapacityReservation, CapacityConsumption, CapacityReservationPage
 
@@ -54,6 +56,9 @@ class RuntimeCapacityAuthority(Protocol):
 
 
 class RuntimeCore(Protocol):
+    def begin_drain(self) -> None: ...
+    def drain_revision(self) -> str: ...
+    async def drain_status(self) -> dict: ...
     async def capacity_readiness(self, request: CapacityRequest) -> str: ...
     @property
     def r4_boot_id(self) -> str: ...
@@ -102,6 +107,22 @@ class RuntimeCore(Protocol):
                                           release_digest: str) -> None: ...
     async def process_birth(self, session: SessionKey) -> ProcessBirthRecord | None: ...
     async def observe_process_birth(self, session: SessionKey) -> ProcessBirthObservation: ...
+    async def read_live_codex_rollout(
+            self, scope: Mapping[str, Any], target: NativeSessionTarget, thread_id: str, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, CodexRolloutEvidence] | None: ...
+    async def read_live_claude_saved_history(
+            self, scope: Mapping[str, Any], target: NativeSessionTarget, session_uuid: str, operation_id: str, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, ClaudeSavedHistory] | None: ...
+    async def read_live_current_claude_saved_history(
+            self, scope: Mapping[str, Any], target: NativeSessionTarget, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, ClaudeSavedHistory] | None: ...
+    async def read_live_current_pi_saved_history(
+            self, scope: Mapping[str, Any], target: NativeSessionTarget, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, PiSavedHistory] | None: ...
     async def reconcile(self, request: ReconcileRequest) -> ReconcileReport: ...
     async def close(self, operation: CloseOperation,
                     context: ExecutionContext, *,
@@ -175,7 +196,10 @@ class Journal(OwnedSlotLedger, ProcessLaunchStore, Protocol):
                     authorization_revision: int | None = None,
                     configuration_revision: int | None = None,
                     process_launch_identity: ProcessLaunchIdentity | None = None,
+                    action: str | None = None,
+                    terminal_event_expected: bool | None = None,
                     ) -> tuple[OperationReceipt, bool]: ...
+    async def drain_snapshot(self) -> dict: ...
     async def cas_session_lease(self, session: SessionKey, *,
                                 expected_connection_generation: int,
                                 connection_generation: int,

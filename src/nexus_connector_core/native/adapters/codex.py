@@ -44,12 +44,22 @@ frozen port cleanly - reported instead of smoothed over, per instructions.
 
 from __future__ import annotations
 
+from ...models import CoreError
 from ..process import (spawn_owned_process, observe_owned_process,
                        record_owned_process_birth)
 from ..framing import FrameLimitExceeded, protocol_lines, stderr_chunks
 from ...protocol import strict_json
+from ...identifiers import is_codex_thread_id
 from ..event_buffers import NativeEventHistory, subscribe
 from ..delta_batches import coalesce_codex_delta
+from ..codex_rollout import observe_rollout
+from ...models import CodexRolloutEvidence
+from ..codex_thread_configuration import (
+    METADATA_KEY,
+    observe_thread_response,
+    observe_viewer_context,
+    retain_viewer_opening,
+)
 
 from ..legacy_environment import child_environment
 
@@ -62,6 +72,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..adapter_types import utc_now_iso
@@ -84,6 +95,7 @@ __all__ = ["CodexAppServerConnector"]
 _METHOD_INITIALIZE = "initialize"
 _METHOD_THREAD_START = "thread/start"
 _METHOD_THREAD_RESUME = "thread/resume"
+_METHOD_THREAD_READ = "thread/read"
 _METHOD_THREAD_FORK = "thread/fork"
 _METHOD_THREAD_INJECT_ITEMS = "thread/inject_items"
 _METHOD_THREAD_UNSUBSCRIBE = "thread/unsubscribe"
@@ -221,6 +233,7 @@ class _ThreadState:
     closing: bool = False
     close_unconfirmed: bool = False
     pending_start_id: int | None = None
+    viewer_opening: dict | None = None
 
 
 class _StderrTail:
@@ -379,12 +392,7 @@ class _CodexTransport:
             self._write_lock.release()
 
     def request(self, method: str, params: Mapping[str, Any], *, timeout_s: float) -> Any:
-        """Correlated call - used ONLY for the handshake (``initialize``,
-        ``thread/start``). Blocks on a single ``Queue.get(timeout=...)``,
-        never a poll loop. Forbidden for :meth:`send`-issued commands (D2's
-        "no correlated reply" contract) - see the module's mismatch note on
-        why the handshake still needs correlation.
-        """
+        """Wait for one correlated response to a handshake, read or qualified control."""
         request_id = self._allocate_id()
         reply_q: queue.Queue[Any] = queue.Queue(maxsize=1)
         with self._pending_lock:
@@ -624,6 +632,8 @@ class CodexAppServerConnector:
         client_info: Mapping[str, str] | None = None,
         handshake_timeout_s: float = 30.0,
         thread_start_overrides: Mapping[str, Any] | None = None,
+        require_authentication: bool = True,
+        confirm_steer: bool = False,
     ) -> None:
         self.capabilities = HarnessCapabilities(
             send_only=False,
@@ -638,6 +648,10 @@ class CodexAppServerConnector:
         self._client_info = _client_info(client_info)
         self._handshake_timeout_s = handshake_timeout_s
         self._thread_start_overrides = dict(thread_start_overrides or {})
+        if type(require_authentication) is not bool:
+            raise ValueError("require_authentication must be boolean")
+        self._require_authentication_for_start = require_authentication
+        self._confirm_steer = confirm_steer
 
         self._transport: _CodexTransport | None = None
         self._startup_close_outcome = "unknown"
@@ -694,9 +708,7 @@ class CodexAppServerConnector:
     # ------------------------------------------------------------------ #
     def start(self, *, owning_agent_id: str,
               resume_thread_id: str | None = None) -> HarnessSession:
-        if resume_thread_id is not None and (
-                not isinstance(resume_thread_id, str) or
-                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}", resume_thread_id)):
+        if resume_thread_id is not None and not is_codex_thread_id(resume_thread_id):
             raise NativeAdapterError(ErrorCode.VALIDATION_ERROR,
                 "invalid Codex resume thread identity.", {"reason": "invalid_resume_thread_id"})
         if resume_thread_id is not None:
@@ -724,7 +736,9 @@ class CodexAppServerConnector:
                 launch_guard = getattr(self, "_launch_guard", None)
                 if launch_guard is not None:
                     launch_guard("codex_start")
-                self._spawn_and_initialize()
+                self._spawn_and_initialize(require_authentication=(
+                    self._require_authentication_for_start and resume_thread_id is None
+                    and self._account_matches_thread_configuration()))
             self._thread_start_attempts += 1
 
         thread_start_params: dict[str, Any] = {
@@ -758,8 +772,14 @@ class CodexAppServerConnector:
                 "Codex resumed thread is not idle.",
                 {"reason": "resume_thread_not_idle"})
 
+        # The response belongs to this thread even if early notifications are
+        # queued (or consumed in a different order). Never retain result/thread:
+        # resume may include the entire transcript and instruction contents.
+        configuration = observe_thread_response(result, method=method, thread_id=thread_id)
+
         session_id = new_harness_session_id()
-        state = _ThreadState(session_id=session_id, thread_id=thread_id, owning_agent_id=owning_agent_id)
+        state = _ThreadState(session_id=session_id, thread_id=thread_id, owning_agent_id=owning_agent_id,
+                             viewer_opening=retain_viewer_opening(configuration))
         with self._sessions_lock:
             if self._early_event_failed:
                 raise EarlyEventLimitExceeded("early_event_limit_exceeded")
@@ -785,9 +805,63 @@ class CodexAppServerConnector:
             status=STATUS_STARTING,
             capabilities=self.capabilities,
             started_at=utc_now_iso(),
-            metadata={"thread_id": thread_id, "resumed": resume_thread_id is not None},
+            metadata={"thread_id": thread_id, "resumed": resume_thread_id is not None,
+                      METADATA_KEY: configuration},
             compatibility_report=dict(self._compatibility_report),
         )
+
+    def read_owned_thread(self, session: HarnessSession, thread_id: str) -> dict:
+        """Observe one registered thread without reading history or changing subscriptions."""
+        thread, read, state, _ = self._read_owned_thread(session, thread_id)
+        viewer_context = observe_viewer_context(thread, read, state.viewer_opening)
+        return read if viewer_context is None else {**read, "viewer_context": viewer_context}
+
+    def read_owned_rollout(self, session: HarnessSession, thread_id: str) -> CodexRolloutEvidence | None:
+        """Observe the persisted file without exporting a path through the presenter."""
+        thread, read, state, transport = self._read_owned_thread(session, thread_id)
+        native_cwd = thread.get("cwd")
+        if (read["status"] != "idle" or read["ephemeral"] or self._cwd is None
+                or type(native_cwd) is not str or Path(native_cwd) != Path(self._cwd)):
+            return None
+        evidence = observe_rollout((transport._env or {}).get("CODEX_HOME"), thread.get("path"),
+                                   thread_id, self._cwd)
+        with self._sessions_lock:
+            if (self._sessions_by_id.get(session.session_id) is not state or self._transport is not transport
+                    or state.closing or state.ended or not transport.is_alive()
+                    or state.active_turn_id is not None or state.pending_start_id is not None
+                    or any(item["pending"] and item["session_id"] == state.session_id
+                           for item in self._approval_requests.values())):
+                return None
+        return evidence
+
+    def _read_owned_thread(self, session: HarnessSession, thread_id: str) -> tuple:
+        with self._sessions_lock:
+            state = self._sessions_by_id.get(session.session_id)
+            transport = self._transport
+            if (state is None or state.thread_id != thread_id or state.ended or state.closing
+                    or transport is None or not transport.is_alive()):
+                raise NativeAdapterError(ErrorCode.NOT_FOUND, "The owned Codex thread is unavailable.")
+        try:
+            result = transport.request(_METHOD_THREAD_READ, {"threadId": thread_id, "includeTurns": False},
+                                       timeout_s=min(self._handshake_timeout_s, 3.0))
+        except NativeAdapterError:
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The owned Codex thread read failed.") from None
+        with self._sessions_lock:
+            if (self._sessions_by_id.get(session.session_id) is not state or self._transport is not transport
+                    or state.closing or state.ended or not transport.is_alive()):
+                raise NativeAdapterError(ErrorCode.CONFLICT, "The owned Codex thread changed during the read.")
+        thread = result.get("thread") if type(result) is dict else None
+        if type(thread) is not dict or thread.get("id") != thread_id or thread.get("turns") != []:
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The Codex read did not return the exact metadata.")
+        status = thread.get("status")
+        kind = status.get("type") if type(status) is dict else None
+        created, updated, ephemeral = (thread.get(name) for name in ("createdAt", "updatedAt", "ephemeral"))
+        if (kind not in ("idle", "active", "systemError") or type(ephemeral) is not bool
+                or any(type(value) is not int or not 0 <= value < 2**53 for value in (created, updated))):
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The Codex thread metadata is unsupported.")
+        read = {"thread_id": thread_id, "status": kind, "created_at": created,
+                "updated_at": updated, "ephemeral": ephemeral}
+        return thread, read, state, transport
 
     def send(self, session: HarnessSession, command: HarnessCommand) -> None:
         with self._sessions_lock:
@@ -821,11 +895,17 @@ class CodexAppServerConnector:
         return self.events(session_id=session_id)
 
     def observe_lifecycle(self, session):
-        result = observe_owned_process(self._transport._proc if self._transport else None)
+        transport = self._transport
+        process = transport._proc if transport else None
+        result = observe_owned_process(process) if process is not None else {"stop_observed": False, "exit_code": None}
         with self._sessions_lock:
             state = self._sessions_by_id.get(session.session_id)
             result["active_turn"] = bool(state and (
                 state.active_turn_id or state.pending_start_id is not None or state.close_unconfirmed))
+            if (state is not None and state.thread_id == session.metadata.get("thread_id")
+                    and not state.ended and not state.closing and transport is self._transport
+                    and process is not None and transport.is_alive()):
+                result["turn_state"] = "BUSY" if result["active_turn"] else "IDLE"
         return result
 
     def events(self, *, session_id=None) -> Iterator[HarnessEvent]:
@@ -919,6 +999,11 @@ class CodexAppServerConnector:
                     state.pending_start_id = request_id
         return self._transport.send_fire_and_forget(method, params, on_allocated=register)
 
+    @property
+    def confirms_steer_acceptance(self) -> bool:
+        return (self._confirm_steer
+                and self._compatibility_report.get("native_version") == "0.157.0")
+
     def _steer(self, state: _ThreadState, command: HarnessCommand) -> None:
         if (command.expected_turn_id is not None and
                 command.expected_turn_id != state.active_turn_id):
@@ -930,12 +1015,23 @@ class CodexAppServerConnector:
                 "cannot steer: no active turn on this codex thread.",
                 {"session_id": state.session_id, "not_sent": True},
             )
+        target = command.expected_turn_id or state.active_turn_id
         params = {
             "threadId": state.thread_id,
-            "expectedTurnId": command.expected_turn_id or state.active_turn_id,
+            "expectedTurnId": target,
             "input": self._text_input(command),
         }
-        self._send_request(state, _METHOD_TURN_STEER, params)
+        if not self.confirms_steer_acceptance:
+            self._send_request(state, _METHOD_TURN_STEER, params)
+            return
+        # The response acknowledges delivery to this turn. Its transcript
+        # and eventual result remain associated with the original submit.
+        try:
+            result = self._transport.request(_METHOD_TURN_STEER, params, timeout_s=5.0)
+        except NativeAdapterError:
+            raise CoreError("OUTCOME_UNKNOWN", "native_send", possible_effect=True) from None
+        if not isinstance(result, dict) or result.get("turnId") != target:
+            raise CoreError("OUTCOME_UNKNOWN", "native_send", possible_effect=True)
 
     def _interrupt(self, state: _ThreadState, command: HarnessCommand | None = None) -> None:
         if (command is not None and command.expected_turn_id is not None and
@@ -1009,7 +1105,20 @@ class CodexAppServerConnector:
         return observe_transport_configuration('codex_app_server', self._transport,
             version=self._compatibility_report.get('native_version'))
 
-    def _spawn_and_initialize(self) -> None:
+    def _account_matches_thread_configuration(self) -> bool:
+        # account/read observes the process default provider, not a prospective
+        # thread override or a resumed thread's saved provider. Do not deny a
+        # custom-provider session using another provider's missing account.
+        overrides = self._thread_start_overrides
+        if overrides.get("modelProvider") is not None:
+            return False
+        if overrides.get("cwd") not in (None, self._cwd):
+            return False
+        config = overrides.get("config")
+        neutral = {"model_reasoning_effort", "features.default_mode_request_user_input"}
+        return config is None or (isinstance(config, dict) and not set(config) - neutral)
+
+    def _spawn_and_initialize(self, *, require_authentication=True) -> None:
         """Spawn the child and complete the ``initialize`` handshake.
 
         ``self._transport`` is assigned ONLY after ``initialize`` succeeds
@@ -1062,6 +1171,22 @@ class CodexAppServerConnector:
                 _METHOD_INITIALIZE, {"clientInfo": self._client_info}, timeout_s=self._handshake_timeout_s
             )
             transport.notify("initialized", {})
+            # Read only: never refresh credentials, launch login, or submit a
+            # thread/turn just to discover that this service cannot authenticate.
+            try:
+                account = transport.request("account/read", {"refreshToken": False},
+                                            timeout_s=self._handshake_timeout_s)
+            except NativeAdapterError as error:
+                # Native error text may contain account information. An unknown
+                # observation is not evidence of missing login.
+                native_error = error.details.get("codex_error")
+                unsupported = (isinstance(native_error, dict)
+                    and type(native_error.get("code")) is int and native_error["code"] == -32601)
+                raise NativeAdapterError(ErrorCode.CONFLICT,
+                    "Provider authentication could not be observed.",
+                    {"reason": "protocol_incompatible" if unsupported
+                        else "provider_auth_observation_unconfirmed"}) from None
+            self._require_authentication(account, required=require_authentication)
         except BaseException:
             self._startup_close_outcome = transport.close()
             self._closed_event.set()
@@ -1082,6 +1207,29 @@ class CodexAppServerConnector:
             initialize_result, client_name=self._client_info["name"])
         self._closed_event.clear()
         self._transport = transport
+
+    @staticmethod
+    def _require_authentication(observation, *, required=True) -> None:
+        """Use only the pinned account/read facts; retain no account details."""
+        if not isinstance(observation, dict) or type(observation.get("requiresOpenaiAuth")) is not bool:
+            raise NativeAdapterError(ErrorCode.CONFLICT,
+                "The provider authentication response is not supported.",
+                {"reason": "protocol_incompatible"})
+        if not observation["requiresOpenaiAuth"]:
+            # Custom providers may not use an OpenAI account at all.
+            return
+        if "account" in observation and observation["account"] is None:
+            if not required:
+                return  # Protocol probe or the selected thread's auth context is unknown.
+            raise NativeAdapterError(ErrorCode.PERMISSION_DENIED,
+                "Provider authentication is unavailable. Sign in locally with Codex "
+                "using the approved provider home before retrying.",
+                {"reason": "provider_auth_required"})
+        account = observation.get("account")
+        if not isinstance(account, dict) or account.get("type") not in {"apiKey", "chatgpt", "amazonBedrock"}:
+            raise NativeAdapterError(ErrorCode.CONFLICT,
+                "The provider authentication response is not supported.",
+                {"reason": "protocol_incompatible"})
 
     # ------------------------------------------------------------------ #
     # Inbound translation (native codex event -> domain HarnessEvent)
@@ -1293,6 +1441,11 @@ class CodexAppServerConnector:
         turn_id: str | None,
     ) -> None:
         kind = _EVENT_KIND_BY_METHOD.get(native_method, _DEFAULT_EVENT_KIND)
+        thread = payload.get("thread")
+        if isinstance(thread, dict) and "path" in thread:
+            # Rollout paths stay with the owning adapter. The thread ID and
+            # other lifecycle metadata remain available to consumers.
+            payload = payload | {"thread": {key: value for key, value in thread.items() if key != "path"}}
         event = HarnessEvent(
             session_id=session_id,
             harness_kind="codex",
@@ -1462,7 +1615,8 @@ class CodexAppServerConnector:
 #    about what the CALLER awaits, not about whether the wire ever sends
 #    one back. Codex answers every request it receives, including the
 #    fire-and-forget ones this connector issues for ``turn/start``,
-#    ``turn/steer`` and ``turn/interrupt``. A late ERROR response to one of
+#    ``turn/interrupt`` and steer on other builds. The qualified steer
+#    path waits for the exact target acknowledgement. A late ERROR response to one of
 #    those has no other producer in the protocol (no notification restates
 #    "your turn/start was rejected"), so this connector still correlates
 #    fire-and-forget request ids internally, purely to convert a late error

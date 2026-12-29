@@ -5,8 +5,10 @@ import os
 import queue
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +25,7 @@ from nexus_connector_core.journal import SQLiteJournal
 from nexus_connector_core.kernel import OperationKernel
 from nexus_connector_core.models import (
     ControlOperation, EventCursor, InstallationCandidate, LaunchIntent, NativeApprovalOperation, OpenOperation, Operation, OperationKey,
-    PreparedLaunch, ShutdownPolicy, TurnOperation,
+    PreparedLaunch, ReconcileRequest, ShutdownPolicy, TurnOperation,
 )
 from nexus_connector_core.native.adapter_types import (
     ErrorCode, HarnessCapabilities, HarnessEvent, HarnessSession,
@@ -33,7 +35,7 @@ from nexus_connector_core.native.adapters.pi import PiRpcConnector
 from nexus_connector_core.native.adapters.codex import CodexAppServerConnector
 from nexus_connector_core.native.adapters.codex import _ThreadState
 from nexus_connector_core.native.adapters.claude_code_stream import ClaudeCodeStreamConnector
-from nexus_connector_core.native.runtime_bridge import CopiedAdapterFactory, CopiedAdapterSession
+from nexus_connector_core.native.runtime_bridge import CopiedAdapterFactory, CopiedAdapterSession, EffectFence
 from nexus_connector_core.native.native_inputs import USER_INPUT
 from nexus_connector_core.native.process import (
     snapshot_owned_process_birth, spawn_owned_process,
@@ -138,6 +140,151 @@ def context():
                             frozenset({"runtime.open", "turn.submit"}))
 
 
+@pytest.mark.parametrize("fault", [
+    "before_interrupt", "natural_finish", "after_interrupt", "before_replacement", "after_replacement", None,
+])
+def test_claude_compound_steer_keeps_journal_and_wire_distinct(tmp_path, fault):
+    peer = Path(__file__).parent / "fixtures" / "claude_stream_peer.py"
+    binary = tmp_path / "synthetic-claude"
+    binary.write_bytes(b"synthetic")
+    frames = []
+    revoked = False
+
+    class Factory:
+        async def open(self, prepared, session_id, authority, *, stream_epoch):
+            connector = ClaudeCodeStreamConnector(
+                binary=sys.executable, argv=("-u", str(peer)), cwd=str(tmp_path),
+                env={"FAKE_CC_SCENARIO": "natural_finish_at_interrupt" if fault == "natural_finish" else "slow_start"})
+            self.connector = connector
+            session = await asyncio.to_thread(connector.start, owning_agent_id=authority.agent_id)
+            self.bridge = CopiedAdapterSession(connector, session, session_id=session_id,
+                stream_epoch=stream_epoch, context=authority)
+            write_json = connector._write_json
+
+            def write(frame, **kwargs):
+                nonlocal revoked
+                write_json(frame, **kwargs)
+                frames.append(frame)
+                if fault == "before_replacement" and frame["type"] == "control_request":
+                    revoked = True
+                if fault == "after_interrupt" and frame["type"] == "control_request":
+                    raise NativeAdapterError(ErrorCode.CONFLICT, "fixture lost the interrupt write outcome")
+                if fault == "after_replacement" and frame.get("message", {}).get("content") == "replacement":
+                    raise NativeAdapterError(ErrorCode.CONFLICT, "fixture lost the replacement write outcome")
+
+            connector._write_json = write
+            return self.bridge
+
+    async def run():
+        candidate = InstallationCandidate("claude_stream", str(binary), fingerprint(binary), "explicit", "selected")
+        journal = SQLiteJournal(tmp_path / "claude-steer.db")
+        factory = Factory()
+        runtime = LocalRuntimeCore(journal, factory, candidates={"claude_stream": candidate},
+            workspace_roots={"ws": str(tmp_path)})
+        authority = replace(context(), allowed_actions=frozenset({
+            "runtime.open", "turn.submit", "turn.steer", "runtime.close"}))
+        cursor = EventCursor("srv", "exe", "session", "epoch")
+
+        async def observe(predicate):
+            async for event in runtime.events(cursor):
+                if predicate(event):
+                    return event
+
+        try:
+            prepared = await runtime.prepare(LaunchIntent("agent", "ws", "claude_stream"), authority)
+            await runtime.open(OpenOperation("open", "session", "epoch", prepared), authority)
+            factory.bridge.effect_fence = EffectFence(probe=lambda: (False, False, revoked, False, False))
+            await runtime.submit(TurnOperation("first", "session", "original"), authority)
+            generating = await asyncio.wait_for(observe(lambda event: event.native_type == "nexus_claude_generating"), 8)
+            assert generating.operation_id == "first" and generating.payload["schema_version"] == 1
+            operation = ControlOperation("steer", "session", "steer", text="replacement", expected_claude_operation_id="first")
+            stale = replace(operation, operation_id="stale-steer", expected_claude_operation_id="other")
+            with pytest.raises(CoreError, match="STALE_TURN") as wrong_target:
+                await runtime.control(stale, authority)
+            assert wrong_target.value.retry_safe and not wrong_target.value.possible_effect
+            assert [frame["type"] for frame in frames] == ["user"]
+            key = OperationKey("srv", "exe", "steer")
+            if fault == "before_interrupt":
+                # Trip the true transport guard after the loop-side checks.
+                def refuse_after_scheduling(frame, **kwargs):
+                    nonlocal revoked
+                    revoked = True
+                    return wrapped(frame, **kwargs)
+                wrapped = factory.connector._write_json
+                factory.connector._write_json = refuse_after_scheduling
+                with pytest.raises(CoreError, match="AGENT_REVOKED") as refused:
+                    await runtime.control(operation, authority)
+                assert refused.value.retry_safe and not refused.value.possible_effect
+                expected_stage = "FAILED"
+            elif fault in {"after_interrupt", "before_replacement", "natural_finish"}:
+                with pytest.raises(CoreError, match="replacement was not written") as partial:
+                    await runtime.control(operation, authority)
+                assert partial.value.possible_effect and not partial.value.retry_safe
+                expected_stage = "OUTCOME_UNKNOWN"
+            elif fault == "after_replacement":
+                with pytest.raises(NativeAdapterError, match="lost the replacement"):
+                    await runtime.control(operation, authority)
+                expected_stage = "OUTCOME_UNKNOWN"
+            else:
+                assert (await runtime.control(operation, authority)).stage == "SUBMITTED"
+                expected_stage = "SUBMITTED"
+
+            receipt = await journal.get_receipt(key)
+            assert receipt.stage == expected_stage
+            assert receipt.possible_effect is (fault != "before_interrupt")
+            assert receipt.retry_safe is (fault == "before_interrupt")
+            before_replay = list(frames)
+            assert await runtime.control(operation, authority) == receipt
+            assert frames == before_replay
+
+            terminal = await asyncio.wait_for(observe(lambda event: event.operation_id == "first" and
+                event.payload.get("delivery_phase") == "terminal"), 8)
+            original_completed = fault in {"before_interrupt", "natural_finish"}
+            assert terminal.payload["delivery_outcome"] == ("success" if original_completed else "interrupted")
+            if fault == "before_interrupt":
+                assert [frame["type"] for frame in frames] == ["user"]
+                assert not factory.bridge.active_turn()
+                return
+            interrupt, = [frame for frame in frames if frame["type"] == "control_request"]
+            await asyncio.wait_for(observe(lambda event: event.native_type == "control_response:success"
+                and event.payload["response"]["request_id"] == interrupt["request_id"]), 8)
+            interrupt_stage = "interrupt_write_unknown" if fault == "after_interrupt" else "interrupt_submitted"
+            stage = {"after_interrupt": "replacement_not_sent", "before_replacement": "replacement_not_sent",
+                     "natural_finish": "replacement_not_sent",
+                     "after_replacement": "replacement_write_unknown", None: "replacement_submitted"}[fault]
+            for fact_stage in (interrupt_stage, stage):
+                fact = await asyncio.wait_for(observe(lambda event: event.native_type == "nexus_claude_steer" and
+                    event.payload.get("stage") == fact_stage), 8)
+                assert fact.operation_id == operation.operation_id
+                assert fact.payload["turn_operation_id"] == "first"
+                assert fact.payload["interrupt_request_id"] == interrupt["request_id"]
+            if fault not in {"after_interrupt", "natural_finish"}:
+                confirmed = await asyncio.wait_for(observe(lambda event: event.native_type == "nexus_claude_steer" and
+                    event.payload.get("stage") == "interrupt_confirmed"), 8)
+                assert confirmed.payload["turn_operation_id"] == "first"
+                assert confirmed.payload["interrupt_request_id"] == interrupt["request_id"]
+            if fault in {"after_interrupt", "before_replacement", "natural_finish"}:
+                assert [frame["type"] for frame in frames] == ["user", "control_request"]
+                assert not factory.bridge.active_turn()
+                expected_terminal = "OUTCOME_UNKNOWN"
+            else:
+                assert [frame["type"] for frame in frames] == ["user", "control_request", "user"]
+                completed = await asyncio.wait_for(observe(lambda event: event.operation_id == "steer" and
+                    event.payload.get("delivery_phase") == "terminal"), 8)
+                assert completed.payload["delivery_outcome"] == "success"
+                expected_terminal = "SUCCEEDED"
+            report = await runtime.reconcile(ReconcileRequest("srv", "exe", ("steer", "first"), ()))
+            assert {item.operation_id: item.stage for item in report.receipts} == {
+                "steer": expected_terminal, "first": "SUCCEEDED" if original_completed else "CANCELLED"}
+            assert (await runtime.control(operation, authority)).stage == expected_terminal
+            assert frames == before_replay
+        finally:
+            await runtime.shutdown(ShutdownPolicy())
+            journal.close()
+
+    asyncio.run(run())
+
+
 def test_pi_launch_file_seals_never_block_sibling_event_loop(monkeypatch, tmp_path):
     import threading
     import nexus_connector_core.build_identity as identity
@@ -204,6 +351,38 @@ class FakeCopiedConnector:
 
     def observe_lifecycle(self, session):
         return {"stop_observed": self.closed}
+
+
+def test_copied_codex_observes_idle_only_for_its_live_thread():
+    async def run():
+        connector = CodexAppServerConnector()
+        exit_status = None
+        process = SimpleNamespace(poll=lambda: exit_status)
+        connector._transport = SimpleNamespace(_proc=process, is_alive=lambda: exit_status is None)
+        state = _ThreadState("native", "reviewed-thread", "agent")
+        native = SimpleNamespace(session_id="native", metadata={"thread_id": "reviewed-thread"})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            bridge = CopiedAdapterSession(connector, native, session_id="session", stream_epoch="epoch",
+                                          context=context(), control_executor=pool, force_executor=pool)
+            assert await bridge.observe() == ("RUNNING", "UNKNOWN")
+            connector._sessions_by_id[native.session_id] = state
+            assert await bridge.observe() == ("RUNNING", "IDLE")
+            state.pending_start_id = 5
+            assert await bridge.observe() == ("RUNNING", "BUSY")
+            state.pending_start_id, state.active_turn_id = None, "active"
+            assert await bridge.observe() == ("RUNNING", "BUSY")
+            state.active_turn_id = None
+            assert await bridge.observe() == ("RUNNING", "IDLE")
+            state.closing = True
+            assert await bridge.observe() == ("RUNNING", "UNKNOWN")
+            state.closing = False
+            native.metadata["thread_id"] = "another-thread"
+            assert await bridge.observe() == ("RUNNING", "UNKNOWN")
+            native.metadata["thread_id"] = state.thread_id
+            exit_status = 0
+            assert await bridge.observe() == ("STOPPED", "UNKNOWN")
+
+    asyncio.run(run())
 
 
 def test_codex_approval_reply_uses_original_pending_method():
@@ -1195,6 +1374,63 @@ def test_factory_passes_only_preapproved_capability_env_to_adapter(monkeypatch, 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("explicit_approval_mode", [False, True])
+def test_saved_claude_keeps_tool_denial_under_a_broader_r4_lease(tmp_path, monkeypatch, explicit_approval_mode):
+    from nexus_connector_core import R4Authority
+    from nexus_connector_core.native import runtime_bridge
+    from nexus_connector_core.native.claude_saved_history import ClaudeSavedHistory
+    from nexus_connector_core.native.claude_terminal_resume import ClaudeTerminalResumeGrant
+
+    home = str(tmp_path)
+    candidate = InstallationCandidate("claude_stream", sys.executable, fingerprint(Path(sys.executable)),
+                                      "explicit", "selected", version="synthetic")
+    prepared = PreparedLaunch(LaunchIntent("agent", "ws", "claude_stream"), candidate,
+        (sys.executable,), home, home, _root_fingerprint(tmp_path), "profile", ())
+    native_uuid = "51131bb3-7843-4c0e-a09b-83ec580e7c75"
+    history = ClaudeSavedHistory(native_uuid, home, home, (1, 1), (1, 2), (1, 3), 100, "a" * 64)
+    authority = R4Authority("session", "workspace-binding", 1, 1, "grant", "lease", 1, "connection", "boot")
+    ctx = context()
+    ctx = replace(ctx, r4_authority=authority, allowed_actions=ctx.allowed_actions | {"approval.decide", "input.provide"})
+    opened = []
+
+    async def environment(_prepared):
+        return {"CLAUDE_CONFIG_DIR": home}
+
+    async def grant(_prepared, session_id, scope):
+        return ClaudeTerminalResumeGrant(history, session_id, scope.server_id, scope.executor_id, scope.binding_id,
+            scope.agent_id, scope.workspace_id, scope.session_owner_generation, scope.authorization_revision,
+            scope.configuration_revision, prepared.profile_fingerprint, prepared.root_fingerprint, lambda: None)
+
+    async def open_terminal(prepared, command, env, session_id, scope, stream_epoch, **options):
+        assert "--tools" not in command
+        assert options["grant"].question_only is False and options["grant"].read_approval is False
+        opened.append(options["grant"].history)
+        return options["grant"]
+
+    monkeypatch.setattr(runtime_bridge, "qualified_build", lambda *args, **kwargs: True)
+    monkeypatch.setattr(runtime_bridge, "require_reviewed_claude_terminal", lambda *args: None)
+    monkeypatch.setattr(runtime_bridge, "open_claude_terminal", open_terminal)
+    factory = CopiedAdapterFactory(environment, claude_resume=grant,
+        native_approvals_enabled=explicit_approval_mode, native_approvals_from_lease=True)
+
+    async def run():
+        try:
+            def launch():
+                return factory.open(prepared, "session", ctx, stream_epoch="epoch",
+                                    resume_claude_session_id=native_uuid)
+            if explicit_approval_mode:
+                with pytest.raises(CoreError, match="CAPABILITY_UNSUPPORTED"):
+                    await launch()
+                assert opened == []
+            else:
+                await launch()
+                assert opened == [history]
+        finally:
+            factory.close()
+
+    asyncio.run(run())
+
+
 def test_factory_pi_native_action_launch_is_scoped_and_adds_local_extension(monkeypatch, tmp_path):
     import nexus_connector_core.native.runtime_bridge as bridge_module
     import nexus_connector_core.native.adapters.pi as pi_module
@@ -1531,6 +1767,72 @@ def test_pi_public_idless_steer_settles_active_turn(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("response,qualified,stage", [
+    ("match", True, "SUCCEEDED"),
+    ("match", False, "SUBMITTED"),
+    ("mismatch", True, "OUTCOME_UNKNOWN"),
+    ("timeout", True, "OUTCOME_UNKNOWN"),
+])
+def test_codex_steer_receipt_requires_the_reviewed_turn_ack(tmp_path, response, qualified, stage):
+    peer = Path(__file__).parent / "fixtures" / "codex_app_server_peer.py"
+    log = tmp_path / "codex-log.jsonl"
+
+    class FixtureFactory:
+        async def open(self, prepared, session_id, authority, *, stream_epoch):
+            connector = CodexAppServerConnector(
+                command=(sys.executable, str(peer), str(log)),
+                cwd=str(tmp_path), env={"CODEX_STEER_RESPONSE": response},
+                handshake_timeout_s=5, confirm_steer=qualified)
+            native = await asyncio.to_thread(connector.start, owning_agent_id=authority.agent_id)
+            return CopiedAdapterSession(connector, native, session_id=session_id,
+                                        stream_epoch=stream_epoch, context=authority)
+
+    async def run():
+        adapter_id = "codex_app_server"
+        candidate = InstallationCandidate(
+            adapter_id, sys.executable, fingerprint(Path(sys.executable)), "explicit", "selected")
+        authority = replace(context(), allowed_actions=frozenset({
+            "runtime.open", "turn.submit", "turn.steer", "turn.interrupt"}))
+        journal = SQLiteJournal(tmp_path / "journal.db")
+        runtime = LocalRuntimeCore(
+            journal, FixtureFactory(), candidates={adapter_id: candidate}, workspace_roots={"ws": str(tmp_path)})
+
+        async def matching_event(native_type):
+            async for event in runtime.events(EventCursor("srv", "exe", "public-session", "epoch")):
+                if event.native_type == native_type:
+                    return event
+
+        try:
+            prepared = await runtime.prepare(LaunchIntent("agent", "ws", adapter_id), authority)
+            await runtime.open(OpenOperation("open", "public-session", "epoch", prepared), authority)
+            await runtime.submit(TurnOperation("turn", "public-session", "TRIGGER_HOLD"), authority)
+            started = await asyncio.wait_for(matching_event("turn/started"), timeout=5)
+            turn_id = started.payload["turn_id"]
+            command = ControlOperation("steer", "public-session", "steer", "new direction", turn_id)
+            if stage == "OUTCOME_UNKNOWN":
+                with pytest.raises(CoreError, match="OUTCOME_UNKNOWN"):
+                    await runtime.control(command, authority)
+            else:
+                await runtime.control(command, authority)
+            receipt = await journal.get_receipt(OperationKey("srv", "exe", "steer"))
+            assert receipt.stage == stage and receipt.possible_effect and not receipt.retry_safe
+            assert await runtime.control(command, authority) == receipt
+            operations = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            steered, = [entry["params"] for entry in operations if entry.get("method") == "turn/steer"]
+            assert steered["expectedTurnId"] == turn_id
+            active = await journal.get_receipt(OperationKey("srv", "exe", "turn"))
+            assert active.stage in {"SUBMITTED", "ACCEPTED", "RUNNING"}
+            await runtime.control(ControlOperation(
+                "interrupt", "public-session", "interrupt", expected_turn_id=turn_id), authority)
+            terminal = await asyncio.wait_for(matching_event("turn/completed"), timeout=5)
+            assert terminal.operation_id == "turn"
+        finally:
+            await runtime.shutdown(ShutdownPolicy(0.1, 0.1))
+            journal.close()
+
+    asyncio.run(run())
+
+
 def test_pi_public_interrupt_settles_and_allows_follow_up_submit(tmp_path):
     peer = Path(__file__).parent / "fixtures" / "pi_rpc_peer.py"
 
@@ -1622,7 +1924,8 @@ def test_copied_peer_terminal_reduces_public_receipt(tmp_path, adapter_id):
                     command=(sys.executable,
                              str(fixture_dir / "codex_app_server_peer.py"),
                              str(tmp_path / "codex-log.jsonl")),
-                    cwd=str(tmp_path), handshake_timeout_s=5)
+                    cwd=str(tmp_path), handshake_timeout_s=5,
+                    env={"CODEX_TEST_EARLY_THREAD": "1"})
             else:
                 peer = fixture_dir / "claude_stream_peer.py"
                 connector = ClaudeCodeStreamConnector(
@@ -1650,15 +1953,23 @@ def test_copied_peer_terminal_reduces_public_receipt(tmp_path, adapter_id):
         await runtime.submit(TurnOperation("turn", "public-session", "hello"),
                              context())
 
+        observed_threads = []
+
         async def terminal():
             async for item in runtime.events(EventCursor("srv", "exe",
                                                         "public-session", "epoch")):
+                if item.native_type == "thread/started":
+                    observed_threads.append(item.payload["thread"])
                 if item.payload.get("delivery_phase") == "terminal":
                     return item
 
         item = await asyncio.wait_for(terminal(), timeout=10)
         assert item.operation_id == "turn"
         assert item.payload["delivery_outcome"] == "success"
+        if adapter_id == "codex_app_server":
+            assert len(observed_threads) == 1
+            assert observed_threads[0]["id"]
+            assert "path" not in observed_threads[0]
         assert (await journal.get_receipt(OperationKey("srv", "exe", "turn"))).stage == "SUCCEEDED"
         await runtime.shutdown(ShutdownPolicy())
         journal.close()
