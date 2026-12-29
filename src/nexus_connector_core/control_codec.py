@@ -9,8 +9,15 @@ from .models import CoreError
 from .protocol import strict_json
 from .lease_denial import LEASE_DENIAL_REVISION, decode_lease_denial
 from .session_release import SESSION_RELEASE_REVISION, decode_session_release
+from .saved_context_link import SAVED_CONTEXT_CODECS
 from .startup_refusal_link import STARTUP_REFUSAL_REVISION, decode_startup_refusal
 from .event_artifacts import EVENT_ARTIFACT_REVISION, decode_event_artifact
+from .targeted_control_link import TARGETED_CONTROL_CODECS
+from .turn_operation import PI_LITERAL_INPUT_REVISION
+from .presentation_link import (
+    CLAUDE_PRESENTATION_LINK_REVISION, decode_claude_presentation_frame,
+    PI_PRESENTATION_LINK_REVISION, PRESENTATION_LINK_REVISION, decode_pi_presentation_frame, decode_presentation_frame,
+)
 
 
 def decode_control_frame(raw: bytes, *, capabilities: Collection[str] = ()) -> dict:
@@ -29,6 +36,23 @@ def decode_control_frame(raw: bytes, *, capabilities: Collection[str] = ()) -> d
         raise CoreError('VALIDATION_ERROR', 'control_decode', retry_safe=True) from error
     if type(header) is not dict:
         raise CoreError('VALIDATION_ERROR', 'control_decode', retry_safe=True)
+    for codec in TARGETED_CONTROL_CODECS:
+        if header.get('contract_revision') == codec.revision:
+            if isinstance(capabilities, (str, bytes)) or codec.revision not in capabilities:
+                raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+            return codec.decode(raw)
+    if header.get('contract_revision') == PI_PRESENTATION_LINK_REVISION:
+        if isinstance(capabilities, (str, bytes)) or PI_PRESENTATION_LINK_REVISION not in capabilities:
+            raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+        return decode_pi_presentation_frame(raw)
+    if header.get('contract_revision') == CLAUDE_PRESENTATION_LINK_REVISION:
+        if isinstance(capabilities, (str, bytes)) or CLAUDE_PRESENTATION_LINK_REVISION not in capabilities:
+            raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+        return decode_claude_presentation_frame(raw)
+    if header.get('contract_revision') == PRESENTATION_LINK_REVISION:
+        if isinstance(capabilities, (str, bytes)) or PRESENTATION_LINK_REVISION not in capabilities:
+            raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+        return decode_presentation_frame(raw)
     if header.get('contract_revision') == EVENT_ARTIFACT_REVISION:
         if isinstance(capabilities, (str, bytes)) or EVENT_ARTIFACT_REVISION not in capabilities:
             raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
@@ -37,6 +61,12 @@ def decode_control_frame(raw: bytes, *, capabilities: Collection[str] = ()) -> d
         if isinstance(capabilities, (str, bytes)) or SESSION_RELEASE_REVISION not in capabilities:
             raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
         return decode_session_release(raw)
+    for codec in SAVED_CONTEXT_CODECS:
+        revision = header.get('contract_revision')
+        if revision in (codec.link_revision, codec.open_revision):
+            if isinstance(capabilities, (str, bytes)) or revision not in capabilities:
+                raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+            return codec.decode_probe(raw) if revision == codec.link_revision else codec.decode_open(raw)
     if header.get('contract_revision') == STARTUP_REFUSAL_REVISION:
         if isinstance(capabilities, (str, bytes)) or STARTUP_REFUSAL_REVISION not in capabilities:
             raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
@@ -49,4 +79,12 @@ def decode_control_frame(raw: bytes, *, capabilities: Collection[str] = ()) -> d
         if isinstance(capabilities, (str, bytes)) or CAPACITY_CONTRACT_REVISION not in capabilities:
             raise CoreError('CAPACITY_PROTOCOL_UNSUPPORTED', 'control_negotiation')
         return decode_capacity_frame(raw)
-    return decode_r4_frame(raw)
+    frame = decode_r4_frame(raw)
+    if (frame['type'] == 'operation.submit' and any(
+            frame['operation_id'].startswith(codec.operation_prefix) for codec in SAVED_CONTEXT_CODECS)):
+        raise CoreError('VERSION_INCOMPATIBLE', 'saved_context_open')
+    if (frame['type'] == 'operation.submit' and frame['action'] == 'turn.submit'
+            and frame['payload'].get('literal') is True
+            and (isinstance(capabilities, (str, bytes)) or PI_LITERAL_INPUT_REVISION not in capabilities)):
+        raise CoreError('VERSION_INCOMPATIBLE', 'control_negotiation')
+    return frame

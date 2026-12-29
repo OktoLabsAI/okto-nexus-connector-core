@@ -250,6 +250,40 @@ class ProcessBirthObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeSessionTarget:
+    opening_operation_id: str
+    adapter_id: str
+    native_session_id: str
+    stream_epoch: str
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSessionOwnerProof:
+    """Point-in-time evidence for a trusted host preparing a presenter."""
+
+    key: SessionKey
+    target: NativeSessionTarget
+    owner_generation: int
+    connection_id: str
+    connection_generation: int
+    boot_id: str
+    process: ProcessBirthRecord
+
+
+@dataclass(frozen=True, slots=True)
+class CodexRolloutEvidence:
+    """Private host observation of a saved file, without authority to resume it."""
+
+    thread_id: str = field(repr=False)
+    state_home: str = field(repr=False)
+    relative_path: tuple[str, ...] = field(repr=False)
+    home_identity: tuple[int, int]
+    file_identity: tuple[int, int]
+    byte_size: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeEvent:
     server_id: str
     executor_id: str
@@ -372,10 +406,15 @@ class Inventory:
 
 @dataclass(frozen=True, slots=True)
 class OpenOperation:
+    """Open a new owner, optionally requiring an exact saved native context."""
+
     operation_id: str
     session_id: str
     stream_epoch: str
     prepared: PreparedLaunch
+    resume_thread_id: str | None = field(default=None, repr=False)
+    resume_claude_session_id: str | None = field(default=None, repr=False)
+    resume_pi_session_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +450,7 @@ class TurnOperation:
     session_id: str
     text: str
     expected_turn_id: str | None = None
+    literal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +461,8 @@ class ControlOperation:
     text: str | None = None
     expected_turn_id: str | None = None
     reason: str | None = None
+    expected_pi_run_id: str | None = None
+    expected_claude_operation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

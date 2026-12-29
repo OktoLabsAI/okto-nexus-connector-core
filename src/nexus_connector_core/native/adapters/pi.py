@@ -97,10 +97,13 @@ from ..process import (spawn_owned_process, observe_owned_process,
                        record_owned_process_birth)
 from ..framing import (ByteFrameLimitExceeded, IncompleteByteFrame,
                        byte_protocol_lines, stderr_chunks)
+from ...models import CoreError, ProcessBirthEvidence
 from ...protocol import strict_json
 from ..event_buffers import NativeEventHistory, subscribe, stop_overflowed_process
 
 from ..legacy_environment import child_environment
+from ..pi_saved_history import PiSavedHistory, PiSavedResumeGrant, observe_pi_saved_history, pi_saved_history_current
+from ..pi_renderer import PiRendererEndpoint
 from ...pi_extension_resource import PiNativeActionLaunch, pi_extension_path
 from .compatibility import pi_version_observation
 
@@ -108,10 +111,12 @@ import itertools
 import json
 import os
 import queue
+import secrets
 import subprocess
 import threading
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..adapter_types import utc_now_iso
@@ -124,7 +129,9 @@ from ..adapter_types import (
     HarnessSession,
     new_harness_session_id,
 )
-from ..adapter_types import ErrorCode, NativeAdapterError, RuntimeCommandRejected
+from ..adapter_types import ErrorCode, NativeAdapterError, RuntimeCommandNotSent, RuntimeCommandRejected
+from ..pi_chat_facts import PI_CHAT_EVENT, valid_pi_chat_fact
+from ..pi_steer_facts import PI_STEER_EVENT, valid_pi_run_id, valid_pi_steer_fact, valid_pi_steer_operation
 
 __all__ = ["PiRpcConnector"]
 
@@ -162,6 +169,7 @@ _VERB_PROMPT = "prompt"
 _VERB_STEER = "steer"
 _VERB_ABORT = "abort"
 _VERB_GET_STATE = "get_state"
+_VERB_SAVED_CONTEXT = "nexus_pi_saved_context"
 
 _TYPE_RESPONSE = "response"
 _TYPE_EXTENSION_UI_REQUEST = "extension_ui_request"
@@ -268,6 +276,7 @@ class _PiTransport:
         dispatch_guards: "object | None" = None,
         on_ui_request: Callable[[dict[str, Any]], bool] | None = None,
         container_id: str | None = None,
+        hosted_session_id: str | None = None,
     ) -> None:
         self._dispatch_guards = dispatch_guards
         self._on_ui_request = on_ui_request
@@ -276,6 +285,12 @@ class _PiTransport:
         self._cwd = cwd
         self._env = dict(env) if env is not None else None
         self._native_action = native_action
+        self._hosted_session_id = hosted_session_id
+        self._hosted_rpc_notices = 0
+        self._hosted_rpc_ready = False
+        self._hosted_rpc_revision = None
+        self._renderer_key = secrets.token_hex(32) if hosted_session_id is not None else None
+        self._renderer_port: int | None = None
         self._on_push_event = on_push_event
         self._on_unmatched_response = on_unmatched_response
         self._on_child_exit = on_child_exit
@@ -312,8 +327,10 @@ class _PiTransport:
         self._termination_requested = threading.Event()
 
     # ------------------------------------------------------------------ #
-    def start(self) -> None:
+    def start(self, *, process_birth_observer: Callable[[ProcessBirthEvidence], None] | None = None) -> None:
         full_env = child_environment(self._env, native_action=self._native_action)
+        if self._renderer_key is not None:
+            full_env["NEXUS_PI_RENDERER_KEY"] = self._renderer_key
         popen_kwargs: dict[str, Any] = dict(
             cwd=self._cwd,
             env=full_env,
@@ -329,6 +346,8 @@ class _PiTransport:
             # the immediate child (quality bar: leave no orphans).
             popen_kwargs["start_new_session"] = True
         self._proc = spawn_owned_process(self._argv, container_id=self._container_id, **popen_kwargs)
+        # The stdout reader can answer unsolicited extension requests before get_state.
+        record_owned_process_birth(self._proc, process_birth_observer)
         threading.Thread(target=self._read_stdout, daemon=True, name="pi-stdout").start()
         threading.Thread(target=self._read_stderr, daemon=True, name="pi-stderr").start()
 
@@ -609,6 +628,17 @@ class _PiTransport:
             # a shape either the response or push-event paths can use.
             self._on_malformed_line(json.dumps(msg), "top-level JSON value is not an object")
             return
+        if self._hosted_session_id is not None and msg.get("type") == "nexus_pi_owned_rpc":
+            self._hosted_rpc_notices += 1
+            port = msg.get("renderer_port")
+            revision = msg.get("revision")
+            self._hosted_rpc_ready = (self._hosted_rpc_notices == 1 and type(revision) is int and revision in (1, 2)
+                and type(port) is int and 1 <= port <= 65535
+                and msg == {"type": "nexus_pi_owned_rpc", "revision": revision, "session_id": self._hosted_session_id,
+                            "renderer_port": port})
+            self._hosted_rpc_revision = revision if self._hosted_rpc_ready else None
+            self._renderer_port = port if self._hosted_rpc_ready else None
+            return
         if msg.get("type") == _TYPE_RESPONSE:
             verb = msg.get("command")
             response_id = msg.get("id")
@@ -704,6 +734,8 @@ class PiRpcConnector:
         handshake_timeout_s: float = 30.0,
         command_timeout_s: float = 30.0,
         version_command: Sequence[str] | None = None,
+        hosted_rpc: Path | None = None,
+        saved_resume: PiSavedResumeGrant | None = None,
     ) -> None:
         self.capabilities = HarnessCapabilities(
             send_only=False,
@@ -730,6 +762,10 @@ class PiRpcConnector:
         if native_action is not None and not isinstance(native_action, PiNativeActionLaunch):
             raise TypeError("native_action must be a trusted PiNativeActionLaunch")
         self._native_action = native_action
+        self._hosted_rpc = hosted_rpc
+        if saved_resume is not None and (type(saved_resume) is not PiSavedResumeGrant or hosted_rpc is None):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "pi_saved_resume", retry_safe=True)
+        self._saved_resume = saved_resume
         self._handshake_timeout_s = handshake_timeout_s
         self._command_timeout_s = command_timeout_s
 
@@ -792,6 +828,66 @@ class PiRpcConnector:
         return observe_transport_configuration('pi_rpc', self._transport,
             version=self._compatibility_report.get('native_version'))
 
+    def read_owned_pi_state(self, session: HarnessSession) -> dict:
+        """Project the exact live session without exposing paths, model or history."""
+        self._validate_session(session)
+        transport = self._transport
+        if (transport is None or not transport.is_alive()
+                or self._compatibility_report.get("native_version") != "0.87.1"
+                or not transport._response_ids_required):
+            raise NativeAdapterError(ErrorCode.CONFIG_ERROR, "Pi presentation state is unavailable.")
+        response = transport.request(_VERB_GET_STATE, {}, timeout_s=min(5.0, self._command_timeout_s))
+        state = response.get("data")
+        if response.get("success") is not True or not isinstance(state, dict):
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The Pi owner did not return session state.")
+        if (state.get("sessionId") != session.session_id or type(state.get("isStreaming")) is not bool
+                or type(state.get("isCompacting")) is not bool or type(state.get("pendingMessageCount")) is not int
+                or not 0 <= state["pendingMessageCount"] < 2**31):
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The Pi state does not match the selected session.")
+        self._validate_session(session)
+        if transport is not self._transport or not transport.is_alive():
+            raise NativeAdapterError(ErrorCode.CONFLICT, "The Pi owner changed during the read.")
+        return {"native_session_id": session.session_id, "is_streaming": state["isStreaming"],
+                "is_compacting": state["isCompacting"], "pending_message_count": state["pendingMessageCount"]}
+
+    def read_current_owned_saved_history(self, session: HarnessSession) -> PiSavedHistory | None:
+        """Observe one flushed, idle session through its hosted RPC owner."""
+        self._validate_session(session)
+        transport = self._transport
+        home = (self._env or {}).get("PI_CODING_AGENT_DIR")
+        if (self._hosted_rpc is None or transport is None or not transport.is_alive()
+                or transport._hosted_rpc_revision != 2 or not transport._response_ids_required or not home):
+            return None
+
+        def state():
+            response = transport.request(_VERB_SAVED_CONTEXT, {}, timeout_s=min(3.0, self._command_timeout_s))
+            data = response.get("data")
+            if (response.get("success") is True and type(data) is dict
+                    and data.keys() == {"sessionId", "sessionFile", "leaf", "entries", "sha256"}
+                    and data["sessionId"] == session.session_id):
+                return data
+            return None
+
+        current = state()
+        if current is None:
+            return None
+        evidence = observe_pi_saved_history(home, self._cwd, current["sessionFile"],
+                                           session.session_id, current["leaf"], current["entries"])
+        if evidence is None or evidence.sha256 != current["sha256"] or state() != current:
+            return None
+        self._validate_session(session)
+        if self._transport is not transport or not transport.is_alive():
+            return None
+        return evidence
+
+    def owned_pi_renderer(self, session: HarnessSession) -> PiRendererEndpoint | None:
+        self._validate_session(session)
+        transport = self._transport
+        if (transport is None or not transport.is_alive() or not transport._hosted_rpc_ready
+                or transport._renderer_port is None or transport._renderer_key is None):
+            return None
+        return PiRendererEndpoint(transport._renderer_port, session.session_id, transport._renderer_key)
+
     def start(self, *, owning_agent_id: str) -> HarnessSession:
         with self._start_lock:
             if self._transport is not None:
@@ -802,7 +898,8 @@ class PiRpcConnector:
                     "instance per session.",
                     {},
                 )
-            session_id = new_harness_session_id()
+            resume = self._saved_resume
+            session_id = resume.history.session_id if resume is not None else new_harness_session_id()
             with self._session_lock:
                 self._session_id = session_id
                 self._owning_agent_id = owning_agent_id
@@ -829,6 +926,7 @@ class PiRpcConnector:
                 on_line_processing_error=self._on_line_processing_error,
                 on_reader_exit=self._on_reader_exit,
                 container_id=getattr(self, '_process_container_id', None),
+                hosted_session_id=session_id if self._hosted_rpc is not None else None,
             )
             # Retain process ownership even if readiness negotiation fails;
             # Core must be able to confirm cleanup and retry containment.
@@ -846,10 +944,16 @@ class PiRpcConnector:
                 # ID-less serialized fallback limited to earlier observations.
                 transport._response_ids_required = (
                     compatibility.get("native_version") == "0.87.1")
-                transport.start()
-                record_owned_process_birth(
-                    getattr(transport, "_proc", None),
-                    getattr(self, "_process_birth_observer", None))
+                if resume is not None:
+                    resume.require_current()
+                    home = (self._env or {}).get("PI_CODING_AGENT_DIR")
+                    if (not home or Path(home) != Path(resume.history.agent_dir)
+                            or Path(self._cwd) != Path(resume.history.workspace)
+                            or not pi_saved_history_current(resume.history)):
+                        raise CoreError("PROFILE_DRIFT", "pi_saved_resume", retry_safe=True)
+                    if launch_guard is not None:
+                        launch_guard("pi_saved_resume")
+                transport.start(process_birth_observer=getattr(self, "_process_birth_observer", None))
                 # Readiness requires a successful response in the documented
                 # object shape; a rejected command only proves pipe connectivity.
                 response = transport.request(_VERB_GET_STATE, {}, timeout_s=self._handshake_timeout_s)
@@ -857,6 +961,11 @@ class PiRpcConnector:
                     raise NativeAdapterError(ErrorCode.CONFIG_ERROR,
                         "protocol_incompatible: Pi get_state readiness was rejected or malformed.",
                         {"reason": "protocol_incompatible", "stage": "get_state"})
+                if self._hosted_rpc is not None and (not transport._response_ids_required
+                        or not transport._hosted_rpc_ready or response["data"].get("sessionId") != session_id):
+                    raise NativeAdapterError(ErrorCode.CONFIG_ERROR,
+                        "The hosted RPC did not confirm the selected Pi session.",
+                        {"reason": "protocol_incompatible", "stage": "hosted_rpc"})
             except BaseException:
                 transport.close()
                 with self._session_lock:
@@ -876,7 +985,7 @@ class PiRpcConnector:
                 self._closed_event.set()
                 raise
 
-        return HarnessSession(
+        harness_session = HarnessSession(
             session_id=session_id,
             harness_kind="pi",
             owning_agent_id=owning_agent_id,
@@ -886,6 +995,18 @@ class PiRpcConnector:
             metadata={"pi_session_id": session_id},
             compatibility_report=compatibility,
         )
+
+        if resume is not None:
+            try:
+                resume.require_current()
+                if self.read_current_owned_saved_history(harness_session) != resume.history:
+                    raise CoreError("PROFILE_DRIFT", "pi_saved_resume", possible_effect=True)
+                if launch_guard is not None:
+                    launch_guard("pi_saved_resume")
+            except BaseException:
+                self.close()
+                raise
+        return harness_session
 
     def send(self, session: HarnessSession, command: HarnessCommand) -> None:
         self._validate_session(session)
@@ -955,13 +1076,32 @@ class PiRpcConnector:
             transport._proc.kill()
 
     def observe_lifecycle(self, session):
-        return observe_owned_process(self._transport._proc if self._transport else None)
+        transport = self._transport
+        lifecycle = observe_owned_process(transport._proc if transport else None)
+        if lifecycle["exit_code"] is not None or not transport._hosted_rpc_ready:
+            return lifecycle
+        try:
+            state = self.read_owned_pi_state(session)
+        except NativeAdapterError:
+            return lifecycle
+        with self._session_lock:
+            if self._ended or self._transport is not transport:
+                return lifecycle
+            # AgentRuntime can report idle before Core observes agent_settled.
+            # Keep capacity fenced until both owners agree the turn is idle.
+            busy = (self._awaiting_settle_generation is not None or state["is_streaming"]
+                    or state["is_compacting"] or state["pending_message_count"] > 0)
+        return lifecycle | {"turn_state": "BUSY" if busy else "IDLE"}
 
     # ------------------------------------------------------------------ #
     # Command translation
     # ------------------------------------------------------------------ #
     def _build_argv(self, pi_session_id: str) -> list[str]:
-        argv = list(self._command) + ["--session-id", pi_session_id]
+        target = (["--session", self._saved_resume.history.session_file] if self._saved_resume is not None
+                  else ["--session-id", pi_session_id])
+        argv = list(self._command) + target
+        if self._hosted_rpc is not None:
+            argv.insert(1, str(self._hosted_rpc))
         if self._provider:
             argv += ["--provider", self._provider]
         if self._model:
@@ -1020,6 +1160,17 @@ class PiRpcConnector:
         if response.get("success") is False:
             self._push_event("error", _TYPE_RESPONSE, dict(response))
 
+    @property
+    def confirms_prompt_acceptance(self) -> bool:
+        """The reviewed RPC replies after preflight and correlates each prompt."""
+        transport = self._transport
+        return (transport is not None and self._hosted_rpc is not None
+                and transport._hosted_rpc_ready and transport._response_ids_required)
+
+    @property
+    def supports_literal_text(self) -> bool:
+        return self.confirms_prompt_acceptance and self._transport._hosted_rpc_revision == 2
+
     @staticmethod
     def _require_accepted(response: Mapping[str, Any], verb: str) -> None:
         if (verb == _VERB_PROMPT and response.get("type") == _TYPE_RESPONSE
@@ -1041,18 +1192,41 @@ class PiRpcConnector:
     def _send_turn(self, command: HarnessCommand) -> None:
         text = self._extract_text(command)
         self._guard_not_awaiting_settle(command.verb)
-        response = self._transport.request(_VERB_PROMPT, {"message": text}, timeout_s=self._command_timeout_s)  # type: ignore[union-attr]
+        message = text
+        if "literal" in command.payload:
+            if command.payload["literal"] is not True or not self.supports_literal_text:
+                raise RuntimeCommandNotSent("Literal Pi input is unavailable.", code="CAPABILITY_UNSUPPORTED")
+            message = {"kind": "nexus_hosted_literal", "text": text}
+        response = self._transport.request(_VERB_PROMPT, {"message": message}, timeout_s=self._command_timeout_s)  # type: ignore[union-attr]
         self._surface_if_rejected(response)
         self._require_accepted(response, _VERB_PROMPT)
 
     def _steer(self, command: HarnessCommand) -> None:
         text = self._extract_text(command)
         self._guard_not_awaiting_settle(command.verb)
-        response = self._transport.request(_VERB_STEER, {"message": text}, timeout_s=self._command_timeout_s)  # type: ignore[union-attr]
+        transport = self._transport
+        run_id = command.payload.get("expected_pi_run_id")
+        if run_id is not None:
+            if (not transport._hosted_rpc_ready or not valid_pi_run_id(run_id)
+                    or not valid_pi_steer_operation(command.operation_id)):
+                raise RuntimeCommandNotSent("The hosted Pi steering target is unavailable.", code="STALE_TURN")
+            message = {"kind": "nexus_hosted_steer", "text": text, "run_id": run_id,
+                       "operation_id": command.operation_id}
+        else:
+            message = text
+        response = transport.request(_VERB_STEER, {"message": message}, timeout_s=self._command_timeout_s)
         self._surface_if_rejected(response)
         self._require_accepted(response, _VERB_STEER)
 
     def _interrupt(self, command: HarnessCommand) -> None:
+        run_id = command.payload.get("expected_pi_run_id")
+        transport = self._transport
+        fields = {}
+        if run_id is not None:
+            if (not transport._hosted_rpc_ready or not valid_pi_run_id(run_id)
+                    or not valid_pi_steer_operation(command.operation_id)):
+                raise RuntimeCommandNotSent("The hosted Pi interrupt target is unavailable.", code="STALE_TURN")
+            fields["nexus_expected_run_id"] = run_id
         with self._session_lock:
             if self._awaiting_settle_generation is not None:
                 raise NativeAdapterError(
@@ -1072,7 +1246,7 @@ class PiRpcConnector:
             # promises a retry-after-agent_settled event that was never
             # going to come, permanently, even though pi itself was alive
             # and reachable. Any exception here now rolls the gate back.
-            response = self._transport.request(_VERB_ABORT, {}, timeout_s=self._command_timeout_s)  # type: ignore[union-attr]
+            response = transport.request(_VERB_ABORT, fields, timeout_s=self._command_timeout_s)
         except BaseException:
             with self._session_lock:
                 if self._awaiting_settle_generation == generation:
@@ -1085,6 +1259,9 @@ class PiRpcConnector:
             with self._session_lock:
                 if self._awaiting_settle_generation == generation:
                     self._awaiting_settle_generation = None
+        if (run_id is not None and response.get("command") == _VERB_ABORT
+                and response.get("success") is False and response.get("nexus_refused_before_abort") is True):
+            raise RuntimeCommandRejected("The reviewed Pi run ended before abort.", failure_code="STALE_TURN")
         self._surface_if_rejected(response)
         self._require_accepted(response, _VERB_ABORT)
 
@@ -1129,6 +1306,21 @@ class PiRpcConnector:
 
     def _on_push_event(self, msg: dict[str, Any]) -> None:
         native_type = msg.get("type")
+        hosted = self._transport is not None and self._transport._hosted_rpc_ready
+        if native_type == PI_CHAT_EVENT:
+            payload = {key: value for key, value in msg.items() if key != "type"}
+            if hosted and payload.get("native_session_id") == self._session_id and valid_pi_chat_fact(payload):
+                self._push_event("tool_activity", native_type, payload)
+            return
+        if native_type == PI_STEER_EVENT:
+            if hosted and valid_pi_steer_fact(msg):
+                self._push_event("tool_activity", native_type,
+                                 {"run_id": msg["run_id"], "stage": msg["stage"]},
+                                 operation_id=msg["operation_id"])
+            return
+        if native_type in ("agent_start", _TYPE_AGENT_SETTLED):
+            if not hosted or not valid_pi_run_id(msg.get("hosted_pi_run_id")):
+                msg = {key: value for key, value in msg.items() if key != "hosted_pi_run_id"}
         if native_type == "agent_start":
             self._input_requests.start_turn()
         elif native_type == _TYPE_AGENT_SETTLED:
@@ -1189,6 +1381,10 @@ class PiRpcConnector:
         stray or duplicate line from the child must not be
         silently dropped (D2: no native occurrence is lost, only coarsened).
         """
+        if msg.get("command") == _VERB_SAVED_CONTEXT:
+            # A reply can arrive after its private request timed out. Preserve
+            # that transport fact without projecting a local path or digest.
+            msg = {"type": _TYPE_RESPONSE, "command": _VERB_SAVED_CONTEXT, "success": False}
         self._push_event("error", _TYPE_RESPONSE, msg)
 
     def _on_child_exit(self, returncode: int | None, stderr_tail: str) -> None:
@@ -1243,7 +1439,7 @@ class PiRpcConnector:
         """
         self._closed_event.set()
 
-    def _push_event(self, kind: str, native_type: str, payload: dict[str, Any]) -> None:
+    def _push_event(self, kind: str, native_type: str, payload: dict[str, Any], *, operation_id=None) -> None:
         session_id = self._session_id
         if session_id is None:
             return  # defensive: cannot happen on the real start()/close() paths
@@ -1254,6 +1450,7 @@ class PiRpcConnector:
             native_event=native_type,
             occurred_at=utc_now_iso(),
             payload=payload,
+            operation_id=operation_id,
         )
         # Append and nonblocking fanout share one ordering lock. Overflow
         # stops the owned process; every affected reader observes an explicit gap.

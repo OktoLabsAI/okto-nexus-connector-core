@@ -29,13 +29,16 @@ class ProcessHTTPEnvironment(Mapping[str, str]):
     Values are immutable and omitted from repr. This object is not a wire DTO
     and is never persisted in a prepared launch or receipt.
     """
-    def __init__(self, values, templates, disabled_mcp_names=(), preset_entries=None, preset_strict=False, pi_mcp_bridge=None):
+    def __init__(self, values, templates, disabled_mcp_names=(), preset_entries=None, preset_strict=False, pi_mcp_bridge=None,
+                 *, claude_question_only=False, claude_read_approval=False):
         self._values = MappingProxyType(dict(values))
         self.http_templates = tuple(templates)
         self.disabled_mcp_names = tuple(disabled_mcp_names)
         self.preset_entries = dict(preset_entries or {})
         self.preset_strict = preset_strict
         self.pi_mcp_bridge = pi_mcp_bridge
+        self.claude_question_only = claude_question_only
+        self.claude_read_approval = claude_read_approval
 
     def __getitem__(self, name):
         return self._values[name]
@@ -171,7 +174,8 @@ async def child_environment(
             raise CoreError("AGENT_AUTH_REQUIRED", "environment")
         env[name] = value
     disabled_mcps = ()
-    if render_http and not inherit_mcps and prepared.intent.adapter_id == 'codex_app_server':
+    if ((render_http or prepared.intent.mcp_preset) and not inherit_mcps
+            and prepared.intent.adapter_id == 'codex_app_server'):
         import asyncio
         from .mcp_inheritance import codex_mcp_names
         disabled_mcps = await asyncio.to_thread(codex_mcp_names, env, prepared.cwd)

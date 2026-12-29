@@ -7,13 +7,17 @@ Its digest detects corruption; it is not a signature from an untrusted peer.
 import hashlib
 import re
 
-from .models import CoreError, NativeApprovalOperation, Operation, OperationKey, OperationReceipt, PreparedLaunch
+from .models import ControlOperation, CoreError, NativeApprovalOperation, OpenOperation, Operation, OperationKey, OperationReceipt, PreparedLaunch
 from .harness_configuration import harness_settings_dict
 from .protocol import canonical_json, intent_hash, strict_json
 from .frame_codec_r4 import decode_r4_frame, encode_r4_frame
 from .installation import effective_installation_ref
+from .identifiers import validate_external_id
 from .close_operation import close_operation_semantic, r4_close_operation
+from .open_operation import open_operation_semantic
+from .turn_operation import r4_turn_operation, turn_operation_semantic
 from .decision_bridge_r4 import native_decision_semantic, r4_native_decision_operation
+from .native.pi_steer_facts import valid_pi_run_id, valid_pi_steer_operation
 from .receipt_bridge_r4 import _checked_source
 
 
@@ -25,11 +29,17 @@ _ACTIONS = {'runtime.open', 'turn.submit', 'turn.steer', 'turn.interrupt',
 
 
 def prepare_r4_receipt_binding(submit_frame, context, *, prepared=None,
-                               stream_epoch=None, applied_operation=None):
-    """Validate and hash the exact local semantic before its native effect."""
+                               stream_epoch=None, applied_operation=None, resume_thread_id=None,
+                               resume_claude_session_id=None, resume_pi_session_id=None):
+    """Validate and hash the exact local semantic, including a host's private target."""
     try:
         frame = _checked_source(submit_frame, context, action=submit_frame.get('action'))
         action, payload = frame['action'], frame['payload']
+        if action != 'runtime.open' and any(
+                item is not None for item in (resume_thread_id, resume_claude_session_id, resume_pi_session_id)):
+            raise CoreError('VALIDATION_ERROR', 'r4_receipt_binding')
+        if applied_operation is not None and action not in ('approval.decide', 'input.provide', 'turn.steer', 'turn.interrupt'):
+            raise CoreError('VALIDATION_ERROR', 'r4_receipt_binding')
         if action == 'runtime.open':
             if (not isinstance(prepared, PreparedLaunch) or not isinstance(stream_epoch, str) or
                     not stream_epoch or prepared.intent.agent_id != context.agent_id or
@@ -40,9 +50,11 @@ def prepare_r4_receipt_binding(submit_frame, context, *, prepared=None,
                     list(prepared.intent.mcp_preset) != payload.get('mcp_preset', []) or
                     effective_installation_ref(prepared.candidate) != payload['candidate_ref']):
                 raise CoreError('PROFILE_DRIFT', 'r4_receipt_binding')
-            semantic = Operation(frame['operation_id'], frame['session_id'], action,
-                {'adapter_id': prepared.intent.adapter_id, 'profile_fingerprint': prepared.profile_fingerprint,
-                 'root_fingerprint': prepared.root_fingerprint, 'stream_epoch': stream_epoch})
+            semantic = open_operation_semantic(OpenOperation(frame['operation_id'],
+                frame['session_id'], stream_epoch, prepared, resume_thread_id=resume_thread_id,
+                resume_claude_session_id=resume_claude_session_id, resume_pi_session_id=resume_pi_session_id))
+        elif action == 'turn.submit':
+            semantic = turn_operation_semantic(r4_turn_operation(frame))
         elif action == 'runtime.close':
             semantic = close_operation_semantic(r4_close_operation(frame))
         elif action in ('approval.decide', 'input.provide'):
@@ -53,8 +65,28 @@ def prepare_r4_receipt_binding(submit_frame, context, *, prepared=None,
             if expected != applied_operation:
                 raise CoreError('OPERATION_CONFLICT', 'r4_receipt_binding')
             semantic = native_decision_semantic(applied_operation)
+        elif action in ('turn.steer', 'turn.interrupt') and applied_operation is not None:
+            if not isinstance(applied_operation, ControlOperation):
+                raise CoreError('VALIDATION_ERROR', 'r4_receipt_binding')
+            claude_target = applied_operation.expected_claude_operation_id
+            run_id = applied_operation.expected_pi_run_id
+            if frame.get('expected_turn_id') is not None or not valid_pi_steer_operation(frame['operation_id']):
+                raise CoreError('VALIDATION_ERROR', 'r4_receipt_binding')
+            key = 'text' if action == 'turn.steer' else 'reason'
+            if claude_target is None and valid_pi_run_id(run_id):
+                target = {'expected_pi_run_id': run_id}
+            elif claude_target is not None and run_id is None and claude_target != frame['operation_id']:
+                target = {'expected_claude_operation_id': validate_external_id(claude_target, stage='r4_receipt_binding')}
+            else:
+                raise CoreError('VALIDATION_ERROR', 'r4_receipt_binding')
+            expected = ControlOperation(frame['operation_id'], frame['session_id'], action.split('.')[1],
+                                        **{key: payload[key]}, **target)
+            if expected != applied_operation:
+                raise CoreError('OPERATION_CONFLICT', 'r4_receipt_binding')
+            semantic = Operation(frame['operation_id'], frame['session_id'], action,
+                                 {key: payload[key], **target})
         else:
-            key = 'text' if action in ('turn.submit', 'turn.steer') else 'reason'
+            key = 'text' if action == 'turn.steer' else 'reason'
             semantic = Operation(frame['operation_id'], frame['session_id'], action,
                                  {key: payload[key]}, frame.get('expected_turn_id'))
         body = dict(schema_version=1, action=action, core_intent_hash=intent_hash(semantic, context),

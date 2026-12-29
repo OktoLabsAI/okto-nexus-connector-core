@@ -7,7 +7,6 @@ from .adapter_types import RuntimeCommandRejected
 import asyncio
 import concurrent.futures
 import json
-import re
 import sys
 import time
 from collections import deque
@@ -15,13 +14,25 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
-from ..models import (CoreError, EffectNotSent, ExecutionContext, PreparedLaunch,
+from ..models import (CodexRolloutEvidence, CoreError, EffectNotSent, ExecutionContext, PreparedLaunch,
                       ProcessBirthEvidence, RuntimeEvent)
 from ..harness_config import _token_env_name
-from ..pi_extension_resource import PiNativeActionLaunch
+from ..identifiers import is_codex_thread_id
+from ..pi_extension_resource import PiNativeActionLaunch, qualify_pi_hosted_rpc
 from .adapter_types import (HarnessCommand, HarnessEvent, HarnessSession,
-                            NativeAdapterError, RuntimeCommandNotSent)
+                            NativeAdapterError, ReplacementNotSentAfterInterrupt, RuntimeCommandNotSent)
 from .adapters.compatibility import qualified_build, can_probe_protocol
+from .claude_chat_facts import CLAUDE_STREAM_CHAT_EVENT, valid_claude_stream_chat_fact
+from .claude_history_identity import CLAUDE_HISTORY_IDENTITY, project_claude_history
+from .pi_saved_history import PiSavedHistory, PiSavedResumeGrant, require_pi_saved_resume_grant
+from .claude_saved_history import ClaudeSavedHistory
+from .claude_terminal_resume import (
+    ClaudeTerminalFreshGrant, ClaudeTerminalResumeGrant, open_claude_terminal, require_claude_fresh_grant,
+    require_claude_resume_grant, require_reviewed_claude_terminal,
+)
+from .claude_terminal_submission import ClaudeTerminalSession
+from .pi_chat_facts import PI_CHAT_EVENT
+from .pi_steer_facts import PI_STEER_EVENT, valid_pi_run_id, valid_pi_steer_operation
 
 #: Reserved capacity for containment/observation calls (C2/R02): physical
 #: force, lifecycle observation and connector close never queue behind the
@@ -86,16 +97,20 @@ class EffectFence:
     its upstream OUTCOME_UNKNOWN handling (no exactly-once claim).
     """
 
-    __slots__ = ("_probe", "_clock", "_lease_deadline", "_deadline_probe")
+    __slots__ = ("_probe", "_clock", "_lease_deadline", "_deadline_probe", "_productive_drain_probe")
 
     def __init__(self, probe=None, *, clock=None, lease_deadline=None,
-                 deadline_probe=None):
+                 deadline_probe=None, productive_drain_probe=None):
         self._probe = probe
         self._clock = clock
         self._lease_deadline = lease_deadline
         self._deadline_probe = deadline_probe
+        self._productive_drain_probe = productive_drain_probe
 
     def check(self, action: str) -> None:
+        if (action in {'send_turn', 'steer'} and self._productive_drain_probe is not None
+                and self._productive_drain_probe()):
+            raise RuntimeCommandNotSent('runtime is draining', code='RUNTIME_DRAINING')
         probe = self._probe
         if probe is not None:
             closed, closing, revoked, expired, faulted = probe()
@@ -161,6 +176,7 @@ class CopiedAdapterSession:
         # coalesce onto the shared unit instead of piling units on the
         # control pool while a backend hangs.
         self._observe_inflight: asyncio.Task | None = None
+        self._presentation_read_inflight: asyncio.Task | None = None
         self.native_id = session.session_id
         self._closed = False
         self._preset_bridge = None
@@ -172,6 +188,8 @@ class CopiedAdapterSession:
         self._replacement_operations: deque[str] = deque()
         self._active_turn_id: str | None = None
         self._pi_started_for_active = False
+        self._active_pi_run_id: str | None = None
+        self._pi_steer_controls: dict[str, str] = {}
         # Claude Code can emit frames on its own (background subagent output,
         # scheduled wakeup, task notification). Count the frames dropped here.
         self._unsolicited_frames = 0
@@ -233,7 +251,25 @@ class CopiedAdapterSession:
         """Whether a native turn was sent without a correlated terminal event."""
         return self._active_operation_id is not None
 
-    async def send(self, verb: str, payload: Mapping[str, str],
+    @property
+    def confirms_prompt_acceptance(self) -> bool:
+        from .adapters.pi import PiRpcConnector
+
+        return isinstance(self._connector, PiRpcConnector) and self._connector.confirms_prompt_acceptance
+
+    @property
+    def supports_literal_text(self) -> bool:
+        from .adapters.pi import PiRpcConnector
+
+        return isinstance(self._connector, PiRpcConnector) and self._connector.supports_literal_text
+
+    @property
+    def confirms_steer_acceptance(self) -> bool:
+        from .adapters.codex import CodexAppServerConnector
+
+        return isinstance(self._connector, CodexAppServerConnector) and self._connector.confirms_steer_acceptance
+
+    async def send(self, verb: str, payload: Mapping[str, Any],
                    operation_id: str, *,
                    expected_turn_id: str | None = None) -> None:
         if self._close_started:
@@ -264,19 +300,38 @@ class CopiedAdapterSession:
             self._active_operation_id = operation_id
             self._active_turn_id = None
             self._pi_started_for_active = False
+            self._active_pi_run_id = None
+            self._pi_steer_controls.clear()
             self._last_outcome = None
             self._last_failure_code = None
         replacement = verb == "steer" and self._session.harness_kind == "claude_code"
+        replaced_operation = self._active_operation_id if replacement else None
+        expected_claude = payload.get("expected_claude_operation_id")
+        if expected_claude is not None and expected_claude != replaced_operation:
+            raise RuntimeCommandNotSent("The reviewed Claude operation changed", code="STALE_TURN")
         if replacement:
             # Claude emits results in submission order. Keep the old operation
             # active through its interrupted result, including when that result
             # arrives before the blocking replacement write returns.
             self._replacement_operations.append(operation_id)
         native_payload = dict(payload)
+        if verb in ("steer", "interrupt") and self._session.harness_kind == "pi":
+            run = self._active_pi_run_id
+            expected = native_payload.get("expected_pi_run_id")
+            if expected is not None and expected != run:
+                raise RuntimeCommandNotSent("The reviewed Pi run changed.", code="STALE_TURN")
+            if verb == "steer" and run is not None and valid_pi_steer_operation(operation_id):
+                if len(self._pi_steer_controls) >= 50:
+                    raise RuntimeCommandNotSent("The Pi control window is full.", code="CAPACITY_EXCEEDED")
+                native_payload["expected_pi_run_id"] = run
+                self._pi_steer_controls[operation_id] = "requested"
         if verb in {"send_turn", "steer"} and self._session.harness_kind == "claude_code":
             native_payload = {"content": native_payload["text"]}
+            if expected_claude is not None:
+                native_payload["expected_claude_operation_id"] = expected_claude
         command = HarnessCommand(self._session.session_id, verb, native_payload,
                                  operation_id=operation_id,
+                                 expected_operation_id=replaced_operation,
                                  expected_turn_id=expected_turn_id)
         try:
             fence = getattr(self, "effect_fence", None)
@@ -305,6 +360,9 @@ class CopiedAdapterSession:
             else:
                 await asyncio.to_thread(self._connector.send,
                                         self._session, command)
+        except ReplacementNotSentAfterInterrupt:
+            self._discard_replacement(operation_id)
+            raise
         except RuntimeCommandNotSent:
             if replacement:
                 self._discard_replacement(operation_id)
@@ -444,6 +502,17 @@ class CopiedAdapterSession:
         await asyncio.to_thread(_guarded_reply)
 
     async def events(self) -> AsyncIterator[RuntimeEvent]:
+        from .codex_thread_configuration import EVENT_TYPE, METADATA_KEY, redact_observation
+
+        metadata = getattr(self._session, 'metadata', {})
+        configuration = metadata.get(METADATA_KEY) if isinstance(metadata, dict) else None
+        if getattr(self._session, 'harness_kind', None) == 'codex' and isinstance(configuration, dict):
+            # Core-originated lifecycle metadata, not a fabricated Codex
+            # notification. It is session-scoped before any queue/discovery
+            # consumption and redacted before the runtime journals the event.
+            payload = redact_observation(configuration, self._redactor.clean)
+            yield RuntimeEvent(self._context.server_id, self._context.executor_id,
+                self._session_id, self._epoch, 0, 'lifecycle', EVENT_TYPE, payload)
         observe_configuration = getattr(self._connector, 'configuration_observation', None)
         if callable(observe_configuration):
             try:
@@ -514,6 +583,34 @@ class CopiedAdapterSession:
             if (native.harness_kind == "pi" and native.native_event == "agent_start" and
                     phase == "started" and self._active_operation_id is not None):
                 self._pi_started_for_active = True
+                run = native.payload.get("hosted_pi_run_id")
+                self._active_pi_run_id = run if valid_pi_run_id(run) else None
+            if native.harness_kind == "claude_code" and native.native_event == "nexus_claude_generating":
+                if native.origin != "nexus" or native.operation_id != self._active_operation_id:
+                    raise CoreError("EVENT_OPERATION_MISMATCH", "native_pump", possible_effect=True)
+            if native.harness_kind == "claude_code" and native.native_event == CLAUDE_STREAM_CHAT_EVENT:
+                if (native.origin != "nexus" or self._active_operation_id is None
+                        or native.operation_id != self._active_operation_id
+                        or not valid_claude_stream_chat_fact(native.payload)):
+                    continue
+            if native.harness_kind == "pi" and native.native_event == PI_STEER_EVENT:
+                operation = native.operation_id
+                stage = native.payload.get("stage")
+                prior = self._pi_steer_controls.get(operation)
+                if (self._active_pi_run_id is None or self._active_operation_id is None
+                        or native.payload.get("run_id") != self._active_pi_run_id):
+                    continue
+                if stage == "queued" and prior == "requested":
+                    self._pi_steer_controls[operation] = "queued"
+                elif stage in {"consumed", "discarded"} and prior == "queued":
+                    del self._pi_steer_controls[operation]
+                else:
+                    continue
+                native = replace(native, payload=native.payload | {"turn_operation_id": self._active_operation_id})
+            if native.harness_kind == "pi" and native.native_event == PI_CHAT_EVENT:
+                if not self._pi_started_for_active or self._active_operation_id is None:
+                    continue
+                native = replace(native, operation_id=self._active_operation_id)
             if native.kind == "turn_started":
                 if native.harness_kind == "codex" and (
                         self._active_operation_id is None or
@@ -572,6 +669,8 @@ class CopiedAdapterSession:
                     if native.harness_kind == "claude_code" and self._replacement_operations else None)
                 self._active_turn_id = None
                 self._pi_started_for_active = False
+                self._active_pi_run_id = None
+                self._pi_steer_controls.clear()
                 self._last_outcome = None
                 self._last_failure_code = None
             elif outcome in {"success", "failed", "interrupted"}:
@@ -589,9 +688,13 @@ class CopiedAdapterSession:
                 operational = strict_json(encoded.decode("utf-8"))
                 action = native_request_action(operational)
                 native = replace(native, operation_id=self._active_operation_id)
+            history = (native.payload.get(CLAUDE_HISTORY_IDENTITY)
+                       if native.harness_kind == "claude_code" and native.native_event == "result:success"
+                       and phase == "terminal" and native.delivery_outcome == "success"
+                       and native.operation_id is not None else None)
             native = replace(native, native_approval=None,
                 payload={key: value for key, value in native.payload.items()
-                         if key not in ("native_approval", "delivery_error_code")})
+                         if key not in ("native_approval", "delivery_error_code", CLAUDE_HISTORY_IDENTITY)})
             event = translate_native_event(self._redactor.scrub(native),
                                          server_id=self._context.server_id,
                                          executor_id=self._context.executor_id,
@@ -600,6 +703,8 @@ class CopiedAdapterSession:
                                          native_session_id=self._session.session_id)
             if terminal_code is not None:
                 event = replace(event, payload={**event.payload, "delivery_error_code": terminal_code})
+            if history is not None:
+                event = project_claude_history(event, history, self._redactor.clean)
             if operational is not None:
                 # This is the authenticated execution plane. Hosts must keep
                 # the immutable proposal separate from UI/history display.
@@ -638,6 +743,103 @@ class CopiedAdapterSession:
                     self._observe_inflight = None
             task.add_done_callback(_clear)
         return await asyncio.shield(task)
+
+    async def read_owned_codex_thread(self, thread_id: str) -> dict:
+        """Coalesce presenter metadata reads independently of containment capacity."""
+        reader = getattr(self._connector, "read_owned_thread", None)
+        if self._session.harness_kind != "codex" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "native_presentation_read")
+        if self._close_started or self._session.metadata.get("thread_id") != thread_id:
+            raise CoreError("SESSION_CONFLICT", "native_presentation_read")
+        return await self._coalesced_presentation_read(reader, self._session, thread_id)
+
+    async def read_owned_pi_state(self) -> dict:
+        reader = getattr(self._connector, "read_owned_pi_state", None)
+        if self._session.harness_kind != "pi" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "native_presentation_read")
+        if self._close_started:
+            raise CoreError("SESSION_CONFLICT", "native_presentation_read")
+        return await self._coalesced_presentation_read(reader, self._session)
+
+    def owned_pi_renderer(self):
+        endpoint = getattr(self._connector, "owned_pi_renderer", None)
+        if self._session.harness_kind != "pi" or not callable(endpoint):
+            return None
+        if self._close_started:
+            raise CoreError("SESSION_CONFLICT", "pi_renderer")
+        try:
+            return endpoint(self._session)
+        except NativeAdapterError:
+            raise CoreError("NATIVE_UNAVAILABLE", "pi_renderer") from None
+
+    async def _coalesced_presentation_read(self, reader, *args):
+        task = self._presentation_read_inflight
+        if task is None or task.done():
+            async def read():
+                try:
+                    return await asyncio.to_thread(reader, *args)
+                except NativeAdapterError:
+                    raise CoreError("NATIVE_UNAVAILABLE", "native_presentation_read") from None
+
+            task = asyncio.create_task(read())
+            self._presentation_read_inflight = task
+
+            def clear(done):
+                if self._presentation_read_inflight is done:
+                    self._presentation_read_inflight = None
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(clear)
+        return await asyncio.shield(task)
+
+    async def read_owned_codex_rollout(self, thread_id: str) -> CodexRolloutEvidence | None:
+        stage = "native_rollout_read"
+        reader = getattr(self._connector, "read_owned_rollout", None)
+        if self._session.harness_kind != "codex" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        if self._close_started or self._session.metadata.get("thread_id") != thread_id:
+            raise CoreError("SESSION_CONFLICT", stage)
+        try:
+            return await asyncio.to_thread(reader, self._session, thread_id)
+        except NativeAdapterError:
+            raise CoreError("NATIVE_UNAVAILABLE", stage) from None
+
+    async def read_current_owned_codex_rollout(self) -> CodexRolloutEvidence | None:
+        thread_id = self._session.metadata.get("thread_id")
+        if not is_codex_thread_id(thread_id):
+            return None
+        return await self.read_owned_codex_rollout(thread_id)
+
+    async def read_owned_claude_history(self, session_uuid: str, operation_id: str) -> ClaudeSavedHistory | None:
+        stage = "native_rollout_read"
+        reader = getattr(self._connector, "read_owned_saved_history", None)
+        if self._session.harness_kind != "claude_code" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        if self._close_started:
+            raise CoreError("SESSION_CONFLICT", stage)
+        return await asyncio.to_thread(reader, self._session, session_uuid, operation_id)
+
+    async def read_current_owned_claude_history(self) -> ClaudeSavedHistory | None:
+        stage = "native_rollout_read"
+        reader = getattr(self._connector, "read_current_owned_saved_history", None)
+        if self._session.harness_kind != "claude_code" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        if self._close_started:
+            raise CoreError("SESSION_CONFLICT", stage)
+        return await asyncio.to_thread(reader, self._session)
+
+    async def read_current_owned_pi_history(self) -> PiSavedHistory | None:
+        stage = "native_rollout_read"
+        reader = getattr(self._connector, "read_current_owned_saved_history", None)
+        if self._session.harness_kind != "pi" or not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        if self._close_started:
+            raise CoreError("SESSION_CONFLICT", stage)
+        try:
+            return await asyncio.to_thread(reader, self._session)
+        except NativeAdapterError:
+            raise CoreError("NATIVE_UNAVAILABLE", stage) from None
 
     async def close(self) -> str:
         preset_error = None
@@ -706,7 +908,8 @@ class CopiedAdapterSession:
                 await self._preset_bridge.close()
             if self._preset_config is not None:
                 self._preset_config.close()
-        return state, "UNKNOWN"
+        turn = lifecycle.get("turn_state")
+        return state, turn if state == "RUNNING" and turn in ("IDLE", "BUSY") else "UNKNOWN"
 
 
 class CopiedAdapterFactory:
@@ -720,9 +923,16 @@ class CopiedAdapterFactory:
                                              Awaitable[Mapping[str, str]]],
                  *, pi_native_action: Callable[[PreparedLaunch, str, ExecutionContext],
                                               Awaitable[PiNativeActionLaunch | None]] | None = None,
+                 pi_hosted_rpc: bool = False,
                  codex_client_info: Mapping[str, str] | None = None,
                  codex_resume: Callable[[PreparedLaunch, str, ExecutionContext],
                                         Awaitable[CodexResumeGrant | None]] | None = None,
+                 claude_resume: Callable[[PreparedLaunch, str, ExecutionContext],
+                                         Awaitable[ClaudeTerminalResumeGrant | None]] | None = None,
+                 pi_saved_resume: Callable[[PreparedLaunch, str, ExecutionContext, Mapping[str, str]],
+                                           Awaitable[PiSavedResumeGrant | None]] | None = None,
+                 claude_fresh: Callable[[PreparedLaunch, str, ExecutionContext, Mapping[str, str]],
+                                        Awaitable[ClaudeTerminalFreshGrant | None]] | None = None,
                  native_approvals_enabled: bool = False,
                  native_approvals_from_lease: bool = False,
                  clock: Callable[[], float] | None = None):
@@ -732,9 +942,13 @@ class CopiedAdapterFactory:
             raise ValueError("native_approvals_from_lease must be bool")
         self._environment = environment
         self._pi_native_action = pi_native_action
+        self._pi_hosted_rpc = pi_hosted_rpc
         self._codex_client_info = (dict(codex_client_info)
                                    if codex_client_info is not None else None)
         self._codex_resume = codex_resume
+        self._claude_resume = claude_resume
+        self._pi_saved_resume = pi_saved_resume
+        self._claude_fresh = claude_fresh
         self._native_approvals_enabled = native_approvals_enabled
         self._native_approvals_from_lease = native_approvals_from_lease
         # C3/S01: the spawn gate ALWAYS has a clock - None never means
@@ -769,13 +983,18 @@ class CopiedAdapterFactory:
                    opening_guard=None,
                    process_birth_recorder: Callable[[ProcessBirthEvidence], Awaitable[None]] | None = None,
                    process_launch=None,
-                   ) -> CopiedAdapterSession:
+                   resume_thread_id: str | None = None,
+                   resume_claude_session_id: str | None = None,
+                   resume_pi_session_id: str | None = None,
+                   ) -> CopiedAdapterSession | ClaudeTerminalSession:
         resources = []
         try:
             return await self._open(prepared, session_id, context, stream_epoch=stream_epoch,
                                     opening_guard=opening_guard, resources=resources,
                                     process_birth_recorder=process_birth_recorder,
-                                    process_launch=process_launch)
+                                    process_launch=process_launch, resume_thread_id=resume_thread_id,
+                                    resume_claude_session_id=resume_claude_session_id,
+                                    resume_pi_session_id=resume_pi_session_id)
         except BaseException:
             for resource in resources:
                 resource.close()
@@ -783,11 +1002,23 @@ class CopiedAdapterFactory:
 
     async def _open(self, prepared: PreparedLaunch, session_id: str,
                     context: ExecutionContext, *, stream_epoch: str, opening_guard, resources,
-                    process_birth_recorder=None, process_launch=None):
+                    process_birth_recorder=None, process_launch=None, resume_thread_id=None,
+                    resume_claude_session_id=None, resume_pi_session_id=None):
         spec = adapter_spec(prepared.intent.adapter_id)
         registered = registered_managed_contract(spec.adapter_id)
         if spec.mode != "managed":
             raise CoreError("CAPABILITY_UNSUPPORTED", "open", retry_safe=True)
+        if resume_thread_id is not None and (spec.native_kind != "codex" or registered is not None):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "codex_resume", retry_safe=True)
+        if resume_claude_session_id is not None:
+            if spec.native_kind != "claude_code" or registered is not None or self._claude_resume is None:
+                raise CoreError("CAPABILITY_UNSUPPORTED", "claude_resume", retry_safe=True)
+            require_reviewed_claude_terminal(prepared, process_launch, process_birth_recorder, opening_guard)
+        if resume_pi_session_id is not None and (
+                spec.native_kind != "pi" or registered is not None or not self._pi_hosted_rpc
+                or self._pi_saved_resume is None or process_launch is None or process_birth_recorder is None
+                or opening_guard is None):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "pi_saved_resume", retry_safe=True)
         # PC11: refuse productive work before secrets/spawn when the host's
         # containment backend cannot honor its contract. Never a silent
         # fallback to bare kill(pid).
@@ -867,6 +1098,39 @@ class CopiedAdapterFactory:
 
         content_snapshot = await asyncio.to_thread(_launch_signature)
         kind = spec.native_kind
+        resume_grant = None
+        claude_grant = None
+        if resume_claude_session_id is not None:
+            claude_grant = await self._claude_resume(prepared, session_id, context)
+            require_claude_resume_grant(claude_grant, resume_claude_session_id, prepared, session_id, context)
+            await asyncio.to_thread(claude_grant.require_current)
+            await _validate_frontier("claude_resume")
+        if kind == "codex" and registered is None:
+            resume_grant = (await self._codex_resume(prepared, session_id, context)
+                            if self._codex_resume is not None else None)
+            await _validate_frontier("codex_resume")
+            if resume_thread_id is not None and (
+                    not is_codex_thread_id(resume_thread_id) or
+                    type(resume_grant) is not CodexResumeGrant or
+                    resume_grant.thread_id != resume_thread_id):
+                raise CoreError("BINDING_NOT_AUTHORIZED", "codex_resume", retry_safe=True)
+            if resume_grant is not None and (
+                    type(resume_grant) is not CodexResumeGrant or
+                    not is_codex_thread_id(resume_grant.thread_id) or
+                    resume_grant.session_id != session_id or
+                    resume_grant.server_id != context.server_id or
+                    resume_grant.executor_id != context.executor_id or
+                    resume_grant.binding_id != context.binding_id or
+                    resume_grant.agent_id != context.agent_id or
+                    resume_grant.workspace_id != context.workspace_id or
+                    resume_grant.session_owner_generation != context.session_owner_generation or
+                    resume_grant.candidate_fingerprint != prepared.candidate.fingerprint or
+                    resume_grant.root_fingerprint != prepared.root_fingerprint or
+                    resume_grant.profile_fingerprint != prepared.profile_fingerprint or
+                    resume_grant.terminal_observed is not True or
+                    resume_grant.persisted_rollout_observed is not True or
+                    resume_grant.exclusive_owner is not True):
+                raise CoreError("BINDING_NOT_AUTHORIZED", "codex_resume", retry_safe=True)
         candidate = prepared.candidate
         def is_qualified(observed):
             return qualified_build(kind, observed.version, sys.platform,
@@ -904,7 +1168,30 @@ class CopiedAdapterFactory:
         from ..harness_config import process_http_arguments
         environment = await self._environment(prepared)
         env = dict(environment)
+        if (kind == "claude_code" and registered is None and resume_claude_session_id is None
+                and self._claude_fresh is not None):
+            claude_grant = await self._claude_fresh(prepared, session_id, context, environment)
+            if claude_grant is not None:
+                require_reviewed_claude_terminal(prepared, process_launch, process_birth_recorder, opening_guard)
+                require_claude_fresh_grant(claude_grant, prepared, session_id, context)
+                await _validate_frontier("claude_terminal_open")
         command = prepared.argv
+        typed_env = isinstance(environment, ProcessHTTPEnvironment)
+        question_only = typed_env and environment.claude_question_only is True
+        read_approval = typed_env and environment.claude_read_approval is True
+        if question_only or read_approval:
+            require_reviewed_claude_terminal(prepared, process_launch, process_birth_recorder, opening_guard)
+            if kind != "claude_code" or not native_approvals_enabled or (question_only and read_approval):
+                raise CoreError("BINDING_NOT_AUTHORIZED", "native_approval_launch", retry_safe=True)
+            command = (*command, "--tools", "AskUserQuestion,Read" if read_approval else "AskUserQuestion")
+        # A Connector lease can authorize approval handling while the reviewed
+        # terminal profile keeps all tools denied. Only the exact profile passes
+        # tools to the terminal and an explicit approval configuration must match.
+        if claude_grant is not None and (claude_grant.question_only != question_only
+                                         or claude_grant.read_approval != read_approval
+                                         or (resume_claude_session_id is not None and self._native_approvals_enabled
+                                             and not (question_only or read_approval))):
+            raise CoreError("CAPABILITY_UNSUPPORTED", "claude_resume", retry_safe=True)
         preset_bridge = environment.pi_mcp_bridge if isinstance(environment, ProcessHTTPEnvironment) else None
         preset_config = None
         if preset_bridge is not None:
@@ -942,33 +1229,16 @@ class CopiedAdapterFactory:
             elif "NEXUS" in name.upper():
                 raise CoreError("BINDING_NOT_AUTHORIZED", "environment",
                                 retry_safe=True)
+        if claude_grant is not None:
+            return await open_claude_terminal(
+                prepared, command, env, session_id, context, stream_epoch, grant=claude_grant,
+                process_launch=process_launch, process_birth_recorder=process_birth_recorder,
+                revalidate_launch=_revalidate_launch, resources=resources,
+                verify_content=lambda: _revalidate_content('claude_terminal_launch', content_snapshot))
         native_action = None
-        resume_grant = None
         if registered is not None:
             connector = load_adapter(spec.adapter_id)(command=command, cwd=prepared.cwd, env=env)
         elif kind == "codex":
-            resume_grant = (await self._codex_resume(prepared, session_id, context)
-                            if self._codex_resume is not None else None)
-            await _validate_frontier('codex_resume')
-            if resume_grant is not None and (
-                    type(resume_grant) is not CodexResumeGrant or
-                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}",
-                                     resume_grant.thread_id) or
-                    resume_grant.session_id != session_id or
-                    resume_grant.server_id != context.server_id or
-                    resume_grant.executor_id != context.executor_id or
-                    resume_grant.binding_id != context.binding_id or
-                    resume_grant.agent_id != context.agent_id or
-                    resume_grant.workspace_id != context.workspace_id or
-                    resume_grant.session_owner_generation != context.session_owner_generation or
-                    resume_grant.candidate_fingerprint != prepared.candidate.fingerprint or
-                    resume_grant.root_fingerprint != prepared.root_fingerprint or
-                    resume_grant.profile_fingerprint != prepared.profile_fingerprint or
-                    resume_grant.terminal_observed is not True or
-                    resume_grant.persisted_rollout_observed is not True or
-                    resume_grant.exclusive_owner is not True):
-                raise CoreError("BINDING_NOT_AUTHORIZED", "codex_resume",
-                                retry_safe=True)
             client_kwargs = (dict(self._codex_client_info)
                              if self._codex_client_info is not None else {})
             # PC08 (F07): the explicit model reaches the verified native
@@ -983,10 +1253,21 @@ class CopiedAdapterFactory:
                 overrides['model'] = explicit_model
             if overrides:
                 client_kwargs['thread_start_overrides'] = overrides
+            if recorded_build and candidate.version == "0.157.0":
+                client_kwargs["confirm_steer"] = True
             connector = load_adapter(spec.adapter_id)(command=command,
                                                       cwd=prepared.cwd, env=env,
                                                       **client_kwargs)
         elif kind == "pi":
+            hosted = {}
+            if self._pi_hosted_rpc:
+                hosted["hosted_rpc"] = await asyncio.to_thread(qualify_pi_hosted_rpc, command, candidate)
+                _revalidate_launch("pi_hosted_rpc")
+            if resume_pi_session_id is not None:
+                pi_grant = await self._pi_saved_resume(prepared, session_id, context, environment)
+                require_pi_saved_resume_grant(pi_grant, resume_pi_session_id, prepared, session_id, context)
+                hosted["saved_resume"] = pi_grant
+                await _validate_frontier("pi_saved_resume")
             native_action = (await self._pi_native_action(prepared, session_id, context)
                              if self._pi_native_action is not None else None)
             await _validate_frontier('native_action')
@@ -997,13 +1278,15 @@ class CopiedAdapterFactory:
                 raise CoreError("BINDING_NOT_AUTHORIZED", "native_action_launch")
             connector = load_adapter(spec.adapter_id)(command=command,
                                                       cwd=prepared.cwd, env=env,
-                                                      native_action=native_action)
+                                                      native_action=native_action, **hosted)
         else:
             connector = load_adapter(spec.adapter_id)(binary=command[0],
                                                       argv=command[1:],
                                                       cwd=prepared.cwd, env=env)
         if native_approvals_enabled and kind in {"codex", "claude_code", "pi"}:
             connector.native_approvals_enabled = True
+        if read_approval:
+            connector.claude_read_approval = True
         secrets = (*credential_values(env),
                    *((native_action.capability_ref,) if native_action is not None else ()))
         redactor = NativeSecretRedactor(secrets)
@@ -1093,6 +1376,8 @@ class CopiedAdapterFactory:
                 raise EffectRejected('Native startup failed and its process was stopped.',
                     failure_code=('NATIVE_PROTOCOL_INCOMPATIBLE'
                         if error.details.get('reason') == 'protocol_incompatible'
+                        else 'PROVIDER_AUTH_REQUIRED'
+                        if error.details.get('reason') == 'provider_auth_required'
                         else 'NATIVE_STARTUP_FAILED')) from error
             raise
         connector._configuration_candidate_ref = prepared.candidate.installation_ref

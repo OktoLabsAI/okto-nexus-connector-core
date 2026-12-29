@@ -11,9 +11,10 @@ import hashlib
 import json
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .discovery import discover_installations
 from .clock import RollbackFencedClock, SystemClock
@@ -21,22 +22,31 @@ from .journal import (SQLiteJournal, validate_claim_namespace,
                       validate_claim_page, validate_compaction_rows)
 from .kernel import OperationKernel
 from .models import (
-    CloseOperation, ControlOperation, CoreError, DiscoveryRequest, EventCursor,
+    CloseOperation, CodexRolloutEvidence, ControlOperation, CoreError, DiscoveryRequest, EventCursor,
     EffectNotSent, EffectRejected, ExecutionContext, InstallationCandidate, Inventory, LaunchIntent,
     OpenOperation, Operation, OperationKey, OperationReceipt, NativeApprovalOperation,
-    PreparedLaunch, OperationCapacityDeferred,
+    PreparedLaunch, OperationCapacityDeferred, OperationNotAdmitted,
     ReconcileReport, ReconcileRequest, RuntimeEvent, RuntimeSnapshot,
     SessionKey, ShutdownPolicy, ShutdownReport, TurnOperation,
     StorageStatus, SessionClaimPage, SessionLeaseState, ProcessBirthRecord, ProcessBirthEvidence,
     ProcessBirthObservation,
+    NativeSessionTarget, NativeSessionOwnerProof,
 )
 from .profiles import prepare_launch, verify_prepared
+from .identifiers import is_codex_thread_id, validate_external_id
+from .open_operation import open_operation_semantic
+from .turn_operation import turn_operation_semantic
 from .protocol import intent_hash
 from .protocol import canonical_json
 from .ports import Journal, Clock, OwnedSlotLedger
 from .targeting import validate_control_target
 from .lease_runtime_r4 import R4LeaseRuntime
+from .native.pi_renderer import PiRendererEndpoint
+from .native.claude_history_identity import claude_session_uuid
+from .native.pi_saved_history import PiSavedHistory
+from .native.claude_saved_history import ClaudeSavedHistory
 from .close_runtime import CloseRuntimeMixin
+from .drain import CooperativeDrain, _ReleasedUnclaimedLaunchProof
 
 
 def _finite_timing(value: object) -> bool:
@@ -94,7 +104,7 @@ class NativeSession(Protocol):
 
     native_id: str
 
-    async def send(self, verb: str, payload: Mapping[str, str],
+    async def send(self, verb: str, payload: Mapping[str, Any],
                    operation_id: str, *,
                    expected_turn_id: str | None = None) -> None: ...
     def events(self) -> AsyncIterator[RuntimeEvent]: ...
@@ -111,6 +121,8 @@ class NativeFactory(Protocol):
     Managed factories may declare ``opening_guard`` and the async
     ``process_birth_recorder`` callback. The latter must finish after spawn
     and before handshake, with the factory retaining containment on failure.
+    An explicit native resume parameter
+    advertises the corresponding exact saved resume.
     """
 
     async def open(self, prepared: PreparedLaunch, session_id: str,
@@ -131,6 +143,7 @@ class _Session:
     sink_task: asyncio.Task[None] | None = None
     sink_sequence: int = 0
     sink_pending: bool = False
+    pump_pending: bool = False
     lease_task: asyncio.Task[None] | None = None
     shutdown_task: asyncio.Task[str] | None = None
     force_task: asyncio.Task[None] | None = None
@@ -178,6 +191,14 @@ class _Session:
     pending_native_requests: dict[str, bytes] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _ReleasedSessionProof:
+    opening_operation_id: str
+    stream_epoch: str
+    session_owner_generation: int
+    sink_sequence: int | None
+
+
 class _SessionTombstones:
     """Bounded lightweight history for evicted sessions (PC07).
 
@@ -187,21 +208,33 @@ class _SessionTombstones:
     one without inventing process state.
     """
 
-    __slots__ = ("_entries", "_capacity")
+    __slots__ = ("_entries", "_capacity", "_released", "revision")
 
     def __init__(self, capacity: int = 1024):
         if type(capacity) is not int or not 1 <= capacity <= 65536:
             raise ValueError("invalid tombstone capacity")
         self._entries: "dict[SessionKey, str]" = {}
         self._capacity = capacity
+        self._released: dict[SessionKey, _ReleasedSessionProof | _ReleasedUnclaimedLaunchProof] = {}
+        self.revision = 0
 
-    def record(self, session: SessionKey, ownership: str) -> None:
+    def record(self, session: SessionKey, ownership: str,
+               proof: _ReleasedSessionProof | _ReleasedUnclaimedLaunchProof | None = None) -> None:
         if len(self._entries) >= self._capacity and session not in self._entries:
-            self._entries.pop(next(iter(self._entries)))
+            oldest = next(iter(self._entries))
+            self._entries.pop(oldest)
+            self._released.pop(oldest, None)
         self._entries[session] = ownership
+        self._released.pop(session, None)
+        if ownership == "released" and proof is not None:
+            self._released[session] = proof
+        self.revision += 1
 
     def get(self, session: SessionKey) -> "str | None":
         return self._entries.get(session)
+
+    def released_proof(self, session: SessionKey) -> _ReleasedSessionProof | _ReleasedUnclaimedLaunchProof | None:
+        return self._released.get(session)
 
 
 class _ReleaseObligation:
@@ -214,15 +247,16 @@ class _ReleaseObligation:
     spawning or forcing an already-stopped resource again.
     """
 
-    __slots__ = ("key", "session_id", "attempt", "retry_task")
+    __slots__ = ("key", "session_id", "attempt", "retry_task", "release_proof")
 
     def __init__(self, key: "OperationKey", session_id: str,
-                 attempt: "._OpeningAttempt | None"):
+                  attempt: "._OpeningAttempt | None", release_proof=None):
         self.key = key
         self.session_id = session_id
         # C10/Z02: optional - owned sessions (independent containment)
         # have no opening attempt to signal.
         self.attempt = attempt
+        self.release_proof = release_proof
         # C9/Y02: the owned durable-release producer (coalesced; the
         # obligation survives a budget-expired wait).
         self.retry_task: "asyncio.Task | None" = None
@@ -310,7 +344,7 @@ class _OpeningAttempt:
         self.waiter_done = False
 
 
-class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
+class LocalRuntimeCore(CooperativeDrain, R4LeaseRuntime, CloseRuntimeMixin):
     """One installation's runtime kernel.
 
     The trusted host supplies selected binaries, local roots and a native
@@ -400,17 +434,27 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             self._factory_accepts_opening_guard = "opening_guard" in factory_parameters
             self._factory_accepts_birth_recorder = "process_birth_recorder" in factory_parameters
             self._factory_accepts_process_launch = "process_launch" in factory_parameters
+            self._factory_accepts_codex_resume = "resume_thread_id" in factory_parameters
+            self._factory_accepts_claude_resume = "resume_claude_session_id" in factory_parameters
+            self._factory_accepts_pi_resume = "resume_pi_session_id" in factory_parameters
         except (TypeError, ValueError, AttributeError):
             # Legacy seams (bare async functions) do not declare it.
             self._factory_accepts_opening_guard = False
             self._factory_accepts_birth_recorder = False
             self._factory_accepts_process_launch = False
+            self._factory_accepts_codex_resume = False
+            self._factory_accepts_claude_resume = False
+            self._factory_accepts_pi_resume = False
         self._uncertain_opens: set[SessionKey] = set()
         self._uncertain_launches = {}
         self._launch_recovery_tasks = {}
         self._lock = asyncio.Lock()
         self._event_changed = asyncio.Condition()
         self._shutting_down = False
+        self._drain_requested = False
+        self._drain_owner_loop = None
+        self._drain_read_task = None
+        self._drain_event_revision = 0
         self._shutdown_policy = ShutdownPolicy()
         # C2/R10: tracked cooperative-cleanup tasks (evictions). Shutdown
         # waits for them within the cleanup budget; none is discarded while
@@ -441,6 +485,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
     async def prepare(self, intent: LaunchIntent,
                       context: ExecutionContext) -> PreparedLaunch:
         self._authorize(context, "runtime.open")
+        self._check_drain_admission('runtime.open')
         if (intent.agent_id != context.agent_id or
                 intent.workspace_id != context.workspace_id):
             raise CoreError("BINDING_NOT_AUTHORIZED", "prepare")
@@ -457,6 +502,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         prepared = await asyncio.to_thread(prepare_launch, intent, candidate, root,
                                            validate_build_identity=False)
         self._authorize(self._current_open_context(context), "runtime.open")
+        self._check_drain_admission('runtime.open')
         return prepared
 
     async def open(self, operation: OpenOperation,
@@ -470,13 +516,8 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         if (prepared.intent.agent_id != context.agent_id or
                 prepared.intent.workspace_id != context.workspace_id):
             raise CoreError("BINDING_NOT_AUTHORIZED", "open")
-        semantic = Operation(operation.operation_id, operation.session_id,
-                             "runtime.open", {
-                                 "adapter_id": prepared.intent.adapter_id,
-                                 "profile_fingerprint": prepared.profile_fingerprint,
-                                 "root_fingerprint": prepared.root_fingerprint,
-                                 "stream_epoch": operation.stream_epoch,
-                             })
+        resume_thread_id = operation.resume_thread_id
+        semantic = open_operation_semantic(operation)
         session_key = SessionKey(context.server_id, context.executor_id,
                                  operation.session_id)
         # C2/R01+C2/R04: the dedup read is authorized I/O and never runs
@@ -485,6 +526,13 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         old = await self._existing(semantic, context)
         if old is not None:
             return old
+        if resume_thread_id is not None and not self._factory_accepts_codex_resume:
+            raise CoreError("CAPABILITY_UNSUPPORTED", "codex_resume", retry_safe=True)
+        if operation.resume_claude_session_id is not None and not self._factory_accepts_claude_resume:
+            raise CoreError("CAPABILITY_UNSUPPORTED", "claude_resume", retry_safe=True)
+        if operation.resume_pi_session_id is not None and not self._factory_accepts_pi_resume:
+            raise CoreError("CAPABILITY_UNSUPPORTED", "pi_saved_resume", retry_safe=True)
+        self._check_drain_admission('runtime.open')
         async with self._lock:
             if (self._shutting_down or session_key in self._sessions or
                     session_key in self._opening or
@@ -507,13 +555,20 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                 raise CoreError("CAPACITY_EXCEEDED", "open", retry_safe=True,
                                 operation_id=operation.operation_id)
             attempt = _OpeningAttempt()
-            attempt.guard.authority_probe = lambda: self._r4_open_blocked(context, operation.session_id)
+            attempt.guard.authority_probe = lambda: (self._drain_requested or
+                self._r4_open_blocked(context, operation.session_id))
             attempt.guard.context_probe = lambda: self._current_open_context(context, operation.session_id)
             self._opening[session_key] = attempt
         # C4/T04: factories that declare the additive opening_guard seam
         # receive the draining fence (legacy/test factories without the
         # parameter are simply not passed it).
         open_kwargs = {"stream_epoch": operation.stream_epoch}
+        if resume_thread_id is not None:
+            open_kwargs["resume_thread_id"] = resume_thread_id
+        if operation.resume_claude_session_id is not None:
+            open_kwargs["resume_claude_session_id"] = operation.resume_claude_session_id
+        if operation.resume_pi_session_id is not None:
+            open_kwargs["resume_pi_session_id"] = operation.resume_pi_session_id
         if self._factory_accepts_opening_guard:
             open_kwargs["opening_guard"] = attempt.guard
         effect_started = False
@@ -536,6 +591,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             if prepared != refreshed:
                 raise CoreError("PROFILE_DRIFT", "open")
             await asyncio.to_thread(verify_prepared, prepared)
+            self._check_drain_admission('runtime.open')
             if self._factory_accepts_process_launch and prepared.intent.mode == 'managed':
                 from .native.process.launch_identity import plan_process_launch
                 from .native.process.launch_exclusion import HostLaunchExclusion
@@ -567,7 +623,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                 nonlocal effect_started, binding_registered
                 self._current_open_context(context, operation.session_id)
                 async with self._lock:
-                    if self._shutting_down:
+                    if self._shutting_down or self._drain_requested:
                         raise EffectNotSent("runtime is draining",
                                             code="RUNTIME_DRAINING")
                 effect_started = True
@@ -593,6 +649,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                 # the Future (and any live handle it returns) stays
                 # supervised by the runtime, never abandoned.
                 try:
+                    self._check_drain_admission('runtime.open')
                     current_context = self._current_open_context(context, operation.session_id)
                     open_task = asyncio.ensure_future(
                         self._native_factory.open(
@@ -648,6 +705,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                                   binding.superseded or self._r4_pending(session_key),
                                  binding.faulted),
                         clock=self._clock.monotonic,
+                        productive_drain_probe=lambda: self._drain_requested,
                         deadline_probe=lambda:
                             binding.context.lease_deadline_monotonic)
                     try:
@@ -716,29 +774,41 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                      context: ExecutionContext) -> OperationReceipt:
         self._external_operation_id(operation.operation_id)
         self._external_session_id(operation.session_id, "submit")
-        if not operation.text or len(operation.text.encode("utf-8")) > 1024 * 1024:
-            raise CoreError("VALIDATION_ERROR", "submit")
-        semantic = Operation(operation.operation_id, operation.session_id,
-                             "turn.submit", {"text": operation.text},
-                             operation.expected_turn_id)
-        return await self._send(semantic, context, "send_turn",
-                                {"text": operation.text})
+        semantic = turn_operation_semantic(operation)
+        return await self._send(semantic, context, "send_turn", semantic.payload)
 
     async def control(self, operation: ControlOperation,
                       context: ExecutionContext) -> OperationReceipt:
+        from .native.pi_steer_facts import valid_pi_run_id, valid_pi_steer_operation
+
         self._external_operation_id(operation.operation_id)
         self._external_session_id(operation.session_id, "control")
+        run_id = operation.expected_pi_run_id
+        claude_target = operation.expected_claude_operation_id
+        if claude_target is not None:
+            self._external_operation_id(claude_target)
+            if (operation.verb not in ("steer", "interrupt") or operation.expected_turn_id is not None
+                    or run_id is not None or claude_target == operation.operation_id):
+                raise CoreError("VALIDATION_ERROR", "control")
+        if run_id is not None and (
+                operation.verb not in ("steer", "interrupt") or operation.expected_turn_id is not None
+                or not valid_pi_run_id(run_id) or not valid_pi_steer_operation(operation.operation_id)):
+            raise CoreError("VALIDATION_ERROR", "control")
         if operation.verb == "interrupt" and operation.text is None:
             if operation.reason is not None and (
                     not isinstance(operation.reason, str) or
                     len(operation.reason) > 1024):
                 raise CoreError("VALIDATION_ERROR", "control")
-            semantic = Operation(operation.operation_id, operation.session_id,
-                                 "turn.interrupt",
-                                 ({"reason": operation.reason}
-                                  if operation.reason is not None else {}),
-                                 operation.expected_turn_id)
-            return await self._send(semantic, context, "interrupt", {})
+            payload = {"reason": operation.reason} if operation.reason is not None else {}
+            native = {}
+            if run_id is not None:
+                native["expected_pi_run_id"] = run_id
+            if claude_target is not None:
+                native["expected_claude_operation_id"] = claude_target
+            payload.update(native)
+            semantic = Operation(operation.operation_id, operation.session_id, "turn.interrupt",
+                                 payload, operation.expected_turn_id)
+            return await self._send(semantic, context, "interrupt", native)
         # Steer targeting is adapter-specific: Codex correlates an explicit
         # native turn ID, while Pi has no native turn ID on the wire and is
         # steered ID-less against its observed active agent run. The
@@ -748,10 +818,14 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             raise CoreError("CAPABILITY_UNSUPPORTED", "control")
         if len(operation.text.encode("utf-8")) > 1024 * 1024:
             raise CoreError("VALIDATION_ERROR", "control")
+        payload = {"text": operation.text}
+        if run_id is not None:
+            payload["expected_pi_run_id"] = run_id
+        if claude_target is not None:
+            payload["expected_claude_operation_id"] = claude_target
         semantic = Operation(operation.operation_id, operation.session_id,
-                             "turn.steer", {"text": operation.text},
-                             operation.expected_turn_id)
-        return await self._send(semantic, context, "steer", {"text": operation.text})
+                             "turn.steer", payload, operation.expected_turn_id)
+        return await self._send(semantic, context, "steer", payload)
 
     async def decide_native_approval(
             self, operation: NativeApprovalOperation,
@@ -883,7 +957,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                     containment=kernel_containment)
 
     async def _send(self, semantic: Operation, context: ExecutionContext,
-                    verb: str, payload: Mapping[str, str]) -> OperationReceipt:
+                    verb: str, payload: Mapping[str, Any]) -> OperationReceipt:
         self._authorize(context, semantic.action)
         # C2/R04: an idempotent retry (same ID, same hash) must receive the
         # known receipt even when the session is faulted, closing, closed or
@@ -893,6 +967,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         old = await self._existing(semantic, context)
         if old is not None:
             return old
+        self._check_drain_admission(semantic.action)
         # PC02.02/C2-R01: the in-memory admission fence is a memory-only
         # critical section - no durable I/O under the global lock, so an
         # expired/revoked/closing session is refused even while some other
@@ -951,12 +1026,18 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         # close/shutdown acquire both before releasing ownership.
         command_lock = (binding.normal_lock if verb == "send_turn"
                         else binding.control_lock)
-        async with command_lock:
+        async with AsyncExitStack() as locks:
+            if verb == "steer" and getattr(binding.native, "terminal_submission", None) is not None:
+                # Keep ordinary submissions out of the interruption-to-replacement
+                # interval. Close acquires both locks in the same order.
+                await locks.enter_async_context(binding.normal_lock)
+            await locks.enter_async_context(command_lock)
             # Revalidation after the (unlocked) journal read: pure memory
             # checks; the global lock stays free for containment.
             old = await self._existing(semantic, context)
             if old is not None:
                 return old
+            self._check_drain_admission(semantic.action)
             binding = self._session(
                 semantic.session_id, context,
                 require_live_lease=semantic.action == "turn.submit")
@@ -975,8 +1056,22 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             if verb in {"steer", "interrupt"}:
                 validate_control_target(binding.adapter_id, semantic.action,
                                         semantic.expected_turn_id)
+            if "expected_pi_run_id" in payload and binding.adapter_id != "pi_rpc":
+                raise CoreError("CAPABILITY_UNSUPPORTED", "control_target")
+            if "expected_claude_operation_id" in payload and binding.adapter_id != "claude_stream":
+                raise CoreError("CAPABILITY_UNSUPPORTED", "control_target")
+            if (verb == "interrupt" and "expected_claude_operation_id" in payload
+                    and not callable(getattr(binding.native, "interrupt", None))):
+                raise CoreError("CAPABILITY_UNSUPPORTED", "control_target", retry_safe=True)
             if semantic.action not in binding.context.allowed_actions:
                 raise CoreError("BINDING_NOT_AUTHORIZED", "admission")
+            if payload.get("literal") is True:
+                from .native.runtime_bridge import CopiedAdapterSession
+                if (not isinstance(binding.native, CopiedAdapterSession)
+                        or not binding.native.supports_literal_text):
+                    raise OperationNotAdmitted(OperationReceipt(
+                        semantic.operation_id, intent_hash(semantic, context), "FAILED", False, True,
+                        semantic.session_id, error_code="CAPABILITY_UNSUPPORTED"))
 
             capacity_key = None
             effect_entered = False
@@ -1000,19 +1095,57 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
 
             async def effect() -> None:
                 nonlocal effect_entered
+                self._check_drain_admission(semantic.action)
                 self._check_r4_context(context, semantic.action, semantic.session_id)
                 if binding.draining and semantic.action != "turn.interrupt":
                     raise EffectNotSent("SESSION_CLOSING")
                 if binding.lease_hold and semantic.action != "turn.interrupt":
                     raise EffectNotSent("LEASE_UPDATE_PENDING")
                 effect_entered = True
-                await binding.native.send(
-                    verb, payload, semantic.operation_id,
-                    expected_turn_id=semantic.expected_turn_id)
+                terminal_submission = getattr(binding.native, "terminal_submission", None)
+                if terminal_submission is not None:
+                    from .native.claude_terminal_submission import ClaudeTerminalSubmission
+                    if (type(terminal_submission) is not ClaudeTerminalSubmission
+                            or binding.adapter_id != "claude_stream"):
+                        raise EffectNotSent("This session cannot submit through a Claude terminal.")
+                    verify = lambda: self._verify_terminal_submission(binding, semantic, context)
+                    if verb == "send_turn":
+                        await terminal_submission.submit(semantic.operation_id, payload["text"], verify)
+                    elif verb == "interrupt":
+                        await binding.native.interrupt(semantic.operation_id, payload.get("expected_claude_operation_id"),
+                            verify=verify, fence=lambda: binding.effect_fence.check("interrupt"))
+                    elif verb == "steer":
+                        target = payload.get("expected_claude_operation_id")
+                        await binding.native.steer(semantic.operation_id, target, payload["text"], verify=verify,
+                            fence=lambda: binding.effect_fence.check("steer"),
+                            settle=lambda: self._wait_for_claude_interrupt(
+                                binding, context, semantic.session_id, target),
+                            record=lambda stage: self._record_claude_steer(binding, semantic, context, target, stage))
+                    else:
+                        raise EffectNotSent("This action is not available through the Claude terminal.")
+                else:
+                    await binding.native.send(
+                        verb, payload, semantic.operation_id,
+                        expected_turn_id=semantic.expected_turn_id)
                 return None
 
             try:
-                return await self._kernel.execute(semantic, context, effect)
+                # Codex/Pi steer modifies the admitted turn; it does not emit
+                # an independent terminal result. Claude replacement does.
+                terminal_expected = (semantic.action == 'turn.submit' or
+                    (semantic.action == 'turn.steer' and binding.adapter_id not in
+                     {'codex_app_server', 'pi_rpc'}))
+                completion_stage = 'SUBMITTED'
+                if verb == 'send_turn' and binding.adapter_id == 'pi_rpc':
+                    from .native.runtime_bridge import CopiedAdapterSession
+                    if isinstance(binding.native, CopiedAdapterSession) and binding.native.confirms_prompt_acceptance:
+                        completion_stage = 'ACCEPTED'
+                if verb == 'steer' and binding.adapter_id == 'codex_app_server':
+                    from .native.runtime_bridge import CopiedAdapterSession
+                    if isinstance(binding.native, CopiedAdapterSession) and binding.native.confirms_steer_acceptance:
+                        completion_stage = 'SUCCEEDED'
+                return await self._kernel.execute(semantic, context, effect,
+                    terminal_event_expected=terminal_expected, completion_stage=completion_stage)
             except BaseException as error:
                 if capacity_key is not None and (not effect_entered or (
                         isinstance(error, CoreError) and error.retry_safe and not error.possible_effect)):
@@ -1172,7 +1305,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             if any(getattr(authority, name) != getattr(s, name) for name in (
                     'workspace_binding_id', 'binding_revision', 'credential_epoch', 'session_id')):
                 return None, 'STALE_OBSERVATION'
-            if (self._shutting_down or binding.closed or binding.closing or binding.faulted
+            if (self._shutting_down or self._drain_requested or binding.closed or binding.closing or binding.faulted
                     or binding.draining or binding.lease_hold or binding.superseded):
                 return None, 'RECOVERING'
             try:
@@ -1257,6 +1390,314 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         if type(session.session_id) is not str or not session.session_id:
             raise ValueError("invalid process birth session")
         return await self._journal.get_process_birth(session)
+
+    async def prove_live_native_session(
+            self, scope: Mapping, target: NativeSessionTarget, *,
+            connection_id: str, connection_generation: int) -> NativeSessionOwnerProof:
+        """Match one exact R4 lease and its Core-owned engine for a trusted host.
+
+        A successful proof is an observation. A presenter must enforce its
+        independent authorization and recheck current ownership at effects.
+        """
+        stage = 'native_session_proof'
+        if not isinstance(target, NativeSessionTarget) or any(
+                type(value) is not str or not 1 <= len(value) <= 160 or not value.isprintable()
+                for value in (target.opening_operation_id, target.adapter_id,
+                              target.native_session_id, target.stream_epoch)):
+            raise CoreError('VALIDATION_ERROR', stage)
+
+        def current():
+            context = self.r4_native_action_context(
+                scope, connection_id=connection_id, connection_generation=connection_generation)
+            key = SessionKey(context.server_id, context.executor_id, scope['session_id'])
+            binding = self._sessions.get(key)
+            if binding is None or any((binding.closing, binding.draining, binding.faulted,
+                                       binding.stop_observed, binding.lease_hold,
+                                       binding.lease_expired, not binding.slot_reserved)):
+                raise CoreError('SESSION_UNKNOWN', stage)
+            if binding.context != context:
+                raise CoreError('STALE_GENERATION', stage)
+            observed = NativeSessionTarget(binding.opening_operation_id, binding.adapter_id,
+                                           binding.native.native_id, binding.epoch)
+            if observed != target:
+                raise CoreError('SESSION_CONFLICT', stage)
+            return key, context, binding
+
+        key, _, binding = current()
+        operation = OperationKey(key.server_id, key.executor_id, target.opening_operation_id)
+        receipt = await self._journal.get_receipt(operation)
+        slot = await self._owned_slots.owned_slot_state(key)
+        if (receipt is None or receipt.session_id != key.session_id or receipt.operation_id != operation.operation_id
+                or receipt.stage not in ('SUBMITTED', 'SUCCEEDED') or not receipt.possible_effect
+                or receipt.native_id != target.native_session_id
+                or slot is None or slot.key != key or slot.released or slot.opening_operation_id != operation.operation_id):
+            raise CoreError('SESSION_CONFLICT', stage)
+
+        observed_birth = await self.observe_process_birth(key)
+        birth = observed_birth.record
+        if (observed_birth.state != 'MATCHING_LIVE' or birth is None or birth.key != key
+                or birth.opening_operation_id != operation.operation_id):
+            raise CoreError('PROCESS_BIRTH_CONFLICT', stage)
+        birth_reader = getattr(binding.native, 'owned_process_birth', None)
+        # The copied adapter observes the retained OS handle through a method.
+        # Older host ports may already expose a recorded birth value.
+        native_birth = await asyncio.to_thread(birth_reader) if callable(birth_reader) else birth_reader
+        if native_birth != birth.evidence:
+            raise CoreError('PROCESS_BIRTH_CONFLICT', stage)
+
+        durable_lease = await self.persisted_lease(key)
+        proved_key, context, still_current = current()
+        expected_lease = SessionLeaseState(
+            key, context.connection_generation, context.session_owner_generation,
+            context.authorization_revision, context.configuration_revision, False)
+        if proved_key != key or still_current is not binding or durable_lease != expected_lease:
+            raise CoreError('STALE_GENERATION', stage)
+        return NativeSessionOwnerProof(
+            key, target, context.session_owner_generation, connection_id,
+            connection_generation, context.r4_authority.boot_id, birth)
+
+    async def read_live_codex_thread(
+            self, scope: Mapping, target: NativeSessionTarget, thread_id: str, *,
+            connection_id: str, connection_generation: int) -> dict:
+        """Observe metadata on this already-owned engine for a trusted host."""
+        stage = "native_presentation_read"
+        if (not isinstance(target, NativeSessionTarget) or target.adapter_id != "codex_app_server"
+                or type(thread_id) is not str or not 1 <= len(thread_id) <= 160 or not thread_id.isprintable()):
+            raise CoreError("VALIDATION_ERROR", stage)
+        channel = dict(connection_id=connection_id, connection_generation=connection_generation)
+        result = await self._read_live_native_presentation(scope, target, channel, "read_owned_codex_thread", thread_id)
+        if result.get("thread_id") != thread_id:
+            raise CoreError("SESSION_CONFLICT", stage)
+        return result
+
+    async def read_live_pi_session(
+            self, scope: Mapping, target: NativeSessionTarget, *,
+            connection_id: str, connection_generation: int) -> dict:
+        """Observe current Pi state for the already-owned session under its exact R4 lease."""
+        stage = "native_presentation_read"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "pi_rpc":
+            raise CoreError("VALIDATION_ERROR", stage)
+        channel = dict(connection_id=connection_id, connection_generation=connection_generation)
+        result = await self._read_live_native_presentation(scope, target, channel, "read_owned_pi_state")
+        if (result.keys() != {"native_session_id", "is_streaming", "is_compacting", "pending_message_count"}
+                or result["native_session_id"] != target.native_session_id
+                or type(result["is_streaming"]) is not bool or type(result["is_compacting"]) is not bool
+                or type(result["pending_message_count"]) is not int or not 0 <= result["pending_message_count"] < 2**31):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return result
+
+    @asynccontextmanager
+    async def _live_pi_renderer(self, scope: Mapping, target: NativeSessionTarget, *,
+                                connection_id: str, connection_generation: int):
+        stage = "pi_renderer"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "pi_rpc":
+            raise CoreError("VALIDATION_ERROR", stage)
+        channel = dict(connection_id=connection_id, connection_generation=connection_generation)
+        before = await self.prove_live_native_session(scope, target, **channel)
+        binding = self._sessions.get(before.key)
+        renderer = getattr(binding.native, "owned_pi_renderer", None) if binding else None
+        endpoint = renderer() if callable(renderer) else None
+        if not isinstance(endpoint, PiRendererEndpoint) or endpoint.session_id != target.native_session_id:
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+
+        async def verify():
+            if (await self.prove_live_native_session(scope, target, **channel) != before
+                    or self._sessions.get(before.key) is not binding or renderer() != endpoint):
+                raise CoreError("STALE_GENERATION", stage)
+
+        yield endpoint, verify
+
+    async def prove_live_pi_renderer(self, scope: Mapping, target: NativeSessionTarget, *,
+                                     connection_id: str, connection_generation: int) -> None:
+        """Prove the already-owned renderer without occupying its viewer slot."""
+        async with self._live_pi_renderer(scope, target, connection_id=connection_id,
+                                          connection_generation=connection_generation) as (_, verify):
+            await verify()
+
+    @asynccontextmanager
+    async def open_live_pi_renderer(self, scope: Mapping, target: NativeSessionTarget, *,
+                                    connection_id: str, connection_generation: int, columns: int, rows: int):
+        """Attach a trusted host to one existing renderer."""
+        async with self._live_pi_renderer(scope, target, connection_id=connection_id,
+                                          connection_generation=connection_generation) as (endpoint, verify):
+            async with endpoint.attach(columns, rows) as reader:
+                await verify()
+
+                async def output():
+                    while True:
+                        try:
+                            async with asyncio.timeout(1):
+                                data = await reader.read_output()
+                        except TimeoutError:
+                            await verify()
+                            continue
+                        if data is None:
+                            return
+                        await verify()
+                        yield data
+
+                async with aclosing(output()) as frames:
+                    yield frames
+
+    @asynccontextmanager
+    async def open_live_pi_editor(self, scope: Mapping, target: NativeSessionTarget, *,
+                                  connection_id: str, connection_generation: int, columns: int, rows: int):
+        """Attach the vendor draft editor without authority to submit a turn."""
+        async with self._live_pi_renderer(scope, target, connection_id=connection_id,
+                                          connection_generation=connection_generation) as (endpoint, verify):
+            async with endpoint.attach(columns, rows, edit=True, verify=verify) as editor:
+                await verify()
+                yield editor
+
+    def has_owned_claude_terminal(self, key: SessionKey) -> bool:
+        """Observe the actual retained adapter without opening or changing it."""
+        from .native.claude_terminal_submission import ClaudeTerminalSession
+
+        binding = self._sessions.get(key)
+        return (binding is not None and isinstance(binding.native, ClaudeTerminalSession)
+                and not (binding.closing or binding.closed or binding.faulted))
+
+    @asynccontextmanager
+    async def open_live_claude_terminal(self, scope: Mapping, target: NativeSessionTarget, *,
+                                        connection_id: str, connection_generation: int):
+        """Read the exact owned terminal under its current R4 lease."""
+        from .native.claude_terminal_submission import ClaudeTerminalSession
+
+        stage = "claude_terminal_read"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "claude_stream":
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        channel = dict(connection_id=connection_id, connection_generation=connection_generation)
+        before = await self.prove_live_native_session(scope, target, **channel)
+        binding = self._sessions.get(before.key)
+        if binding is None or not isinstance(binding.native, ClaudeTerminalSession):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        reader = binding.native.open_terminal_reader()
+
+        async def output():
+            while True:
+                try:
+                    frame = await reader.read_output()
+                except TimeoutError:
+                    frame = b""
+                after = await self.prove_live_native_session(scope, target, **channel)
+                if after != before or self._sessions.get(before.key) is not binding:
+                    raise CoreError("STALE_GENERATION", stage)
+                if frame is None:
+                    return
+                if frame:
+                    yield frame
+
+        async with aclosing(output()) as frames:
+            yield frames
+
+    async def _read_live_native_presentation(self, scope, target, channel, reader_name, *args):
+        stage = "native_presentation_read"
+        before = await self.prove_live_native_session(scope, target, **channel)
+        binding = self._sessions.get(before.key)
+        reader = getattr(binding.native, reader_name, None) if binding is not None else None
+        if not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        result = await reader(*args)
+        after = await self.prove_live_native_session(scope, target, **channel)
+        if before != after or self._sessions.get(before.key) is not binding or not isinstance(result, dict):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return result
+
+    async def read_live_codex_rollout(
+            self, scope: Mapping, target: NativeSessionTarget, thread_id: str, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, CodexRolloutEvidence] | None:
+        """Bind a private file observation to the same live Core owner across the read."""
+        stage = "native_rollout_read"
+        if (not isinstance(target, NativeSessionTarget) or target.adapter_id != "codex_app_server"
+                or not is_codex_thread_id(thread_id)):
+            raise CoreError("VALIDATION_ERROR", stage)
+        observed = await self._read_live_saved_history(scope, target, "read_owned_codex_rollout", (thread_id,),
+            connection_id=connection_id, connection_generation=connection_generation)
+        if observed is not None and (type(observed[1]) is not CodexRolloutEvidence or observed[1].thread_id != thread_id):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return observed
+
+    async def read_live_current_codex_rollout(
+            self, scope: Mapping, target: NativeSessionTarget, *, connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, CodexRolloutEvidence] | None:
+        """Read the exact owner's current thread for the trusted host, without a caller-supplied thread ID."""
+        stage = "native_rollout_read"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "codex_app_server":
+            raise CoreError("VALIDATION_ERROR", stage)
+        observed = await self._read_live_saved_history(scope, target, "read_current_owned_codex_rollout", (),
+            connection_id=connection_id, connection_generation=connection_generation)
+        if observed is not None and (type(observed[1]) is not CodexRolloutEvidence
+                                     or not is_codex_thread_id(observed[1].thread_id)):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return observed
+
+    async def read_live_claude_saved_history(
+            self, scope: Mapping, target: NativeSessionTarget, session_uuid: str, operation_id: str, *,
+            connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, ClaudeSavedHistory] | None:
+        """Bind an exact terminal Claude operation and its saved file to the live owner."""
+        stage = "native_rollout_read"
+        if (not isinstance(target, NativeSessionTarget) or target.adapter_id != "claude_stream"
+                or claude_session_uuid(session_uuid) is None):
+            raise CoreError("VALIDATION_ERROR", stage)
+        validate_external_id(operation_id, stage=stage)
+        observed = await self._read_live_saved_history(scope, target, "read_owned_claude_history",
+            (session_uuid, operation_id), connection_id=connection_id, connection_generation=connection_generation)
+        if observed is not None and (
+                type(observed[1]) is not ClaudeSavedHistory or observed[1].session_uuid != session_uuid):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return observed
+
+    async def read_live_current_claude_saved_history(
+            self, scope: Mapping, target: NativeSessionTarget, *, connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, ClaudeSavedHistory] | None:
+        """Read only the latest corroborated dialogue of the exact live Claude owner."""
+        stage = "native_rollout_read"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "claude_stream":
+            raise CoreError("VALIDATION_ERROR", stage)
+        observed = await self._read_live_saved_history(scope, target, "read_current_owned_claude_history", (),
+            connection_id=connection_id, connection_generation=connection_generation)
+        if observed is not None and (type(observed[1]) is not ClaudeSavedHistory
+                                     or claude_session_uuid(observed[1].session_uuid) is None):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return observed
+
+    async def read_live_current_pi_saved_history(
+            self, scope: Mapping, target: NativeSessionTarget, *, connection_id: str, connection_generation: int,
+    ) -> tuple[NativeSessionOwnerProof, PiSavedHistory] | None:
+        """Read the flushed branch of one exact, idle Pi owner."""
+        stage = "native_rollout_read"
+        if not isinstance(target, NativeSessionTarget) or target.adapter_id != "pi_rpc":
+            raise CoreError("VALIDATION_ERROR", stage)
+        observed = await self._read_live_saved_history(scope, target, "read_current_owned_pi_history", (),
+            connection_id=connection_id, connection_generation=connection_generation)
+        if observed is not None and (type(observed[1]) is not PiSavedHistory
+                                     or observed[1].session_id != target.native_session_id):
+            raise CoreError("SESSION_CONFLICT", stage)
+        return observed
+
+    async def _read_live_saved_history(self, scope, target, reader_name, args, *,
+                                       connection_id, connection_generation):
+        stage = "native_rollout_read"
+        channel = dict(connection_id=connection_id, connection_generation=connection_generation)
+        before = await self.prove_live_native_session(scope, target, **channel)
+        binding = self._sessions.get(before.key)
+        reader = getattr(binding.native, reader_name, None) if binding is not None else None
+        if not callable(reader):
+            raise CoreError("CAPABILITY_UNSUPPORTED", stage)
+        if binding.normal_lock.locked():
+            return None
+        async with binding.normal_lock:
+            if self._active_turn(binding) or binding.pending_native_requests:
+                return None
+            evidence = await reader(*args)
+            after = await self.prove_live_native_session(scope, target, **channel)
+            if before != after or self._sessions.get(before.key) is not binding:
+                raise CoreError("STALE_GENERATION", stage)
+            if evidence is None or self._active_turn(binding) or binding.pending_native_requests:
+                return None
+        return before, evidence
 
     async def legacy_operation_receipt(
             self, server_id: str, executor_id: str,
@@ -1531,13 +1972,21 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
             stop_container=recover_launch_container)
         if recovered.state != 'STOPPED':
             return
+        proof = None
         if recovered.record.stop_proof == 'NEVER_CLAIMED':
-            await self._journal.settle_unclaimed_process_launch(identity)
+            receipt = await self._journal.settle_unclaimed_process_launch(identity)
+            if (recovered.record.identity != identity or recovered.record.spawn_claimed is not False
+                    or recovered.record.producer_fenced is not True or receipt.stage != 'FAILED'
+                    or receipt.operation_id != identity.opening_operation_id
+                    or receipt.session_id != session.session_id):
+                raise CoreError('RECONCILIATION_REQUIRED', 'failed_launch_release')
+            proof = _ReleasedUnclaimedLaunchProof(recovered.record)
         # The opening's unknown receipt remains unknown for a claimed launch.
         # Stopped resources and durable release are separate observations.
         self._session_tombstones.record(session, 'unknown')
         await self._durable_release(session,
-            OperationKey(session.server_id, session.executor_id, identity.opening_operation_id), None)
+            OperationKey(session.server_id, session.executor_id, identity.opening_operation_id), None,
+            release_proof=proof)
 
     def _dispose_factory_if_resolved(self) -> None:
         if self._factory_disposed:
@@ -1700,6 +2149,11 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
 
     @staticmethod
     def _active_turn(binding: _Session) -> bool:
+        terminal_submission = getattr(binding.native, "terminal_submission", None)
+        if terminal_submission is not None:
+            from .native.claude_terminal_submission import ClaudeTerminalSubmission
+            if type(terminal_submission) is ClaudeTerminalSubmission:
+                return terminal_submission.active_turn()
         probe = getattr(binding.native, "active_turn", None)
         if probe is None:
             return False
@@ -1860,11 +2314,27 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                 async with self._lock:
                     if (self._sessions.get(session) is binding and
                             binding.closed):
+                        # Local, bounded evidence only. A stopped process alone
+                        # cannot retire a claim or prove that producers settled.
+                        proof = None
+                        if (binding.stop_observed and not binding.slot_reserved
+                                and binding.opening_operation_id is not None
+                                and not binding.pending_native_requests
+                                and not binding.pump_pending and not binding.sink_pending
+                                and not binding.lease_cas_pending and not binding.lease_hold
+                                and not binding.superseded
+                                and all(task is None or task.done() for task in (
+                                    binding.pump, binding.sink_task, binding.lease_task,
+                                    binding.force_task, binding.lease_reconcile_task))):
+                            proof = _ReleasedSessionProof(
+                                binding.opening_operation_id, binding.epoch,
+                                binding.context.session_owner_generation,
+                                binding.sink_sequence if self._event_sink is not None else None)
                         del self._sessions[session]
                         self._session_tombstones.record(
                             session,
                             "released" if not binding.slot_reserved
-                            else "unknown")
+                            else "unknown", proof)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2268,7 +2738,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                     binding.opening_operation_id == obligation.key.operation_id):
                 binding.slot_reserved = False
             if self._session_tombstones.get(session) is not None:
-                self._session_tombstones.record(session, "released")
+                self._session_tombstones.record(session, "released", obligation.release_proof)
             self._uncertain_opens.discard(session)
             self._opening.pop(session, None)
             if obligation.attempt is not None:
@@ -2319,7 +2789,7 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
 
     async def _durable_release(self, session: SessionKey,
                                key: "OperationKey",
-                               attempt: "._OpeningAttempt | None") -> bool:
+                               attempt: "._OpeningAttempt | None", *, release_proof=None) -> bool:
         """The ONE durable-release route for a proven-stopped slot
         (C10/Z02.3): initial release of a stopped handle, containment
         retry and shutdown all consult the OBLIGATION first.
@@ -2335,8 +2805,10 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         obligation = self._release_obligations.get(session)
         if obligation is None:
             obligation = _ReleaseObligation(key, session.session_id,
-                                            attempt)
+                                            attempt, release_proof)
             self._release_obligations[session] = obligation
+        elif release_proof is not None and (obligation.key != key or obligation.release_proof != release_proof):
+            raise CoreError('RECONCILIATION_REQUIRED', 'failed_launch_release')
         self._schedule_release_retries()
         task = obligation.retry_task
         if task is None:
@@ -2836,10 +3308,52 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
         except Exception:
             binding.faulted = True
 
+    async def _wait_for_claude_interrupt(self, binding, context, session_id, target):
+        key = OperationKey(context.server_id, context.executor_id, target)
+        async with asyncio.timeout(10), self._event_changed:
+            while True:
+                receipt = await self._journal.get_receipt(key)
+                if (receipt is not None and receipt.session_id == session_id and receipt.possible_effect
+                        and receipt.stage in {"SUCCEEDED", "FAILED", "CANCELLED"}
+                        and not binding.native.terminal_submission.owns_turn(target)):
+                    return receipt.stage
+                await self._event_changed.wait()
+
+    async def _record_claude_steer(self, binding, operation, context, target, stage):
+        session = SessionKey(context.server_id, context.executor_id, operation.session_id)
+        await self._journal.record_event(RuntimeEvent(
+            session.server_id, session.executor_id, session.session_id, binding.epoch, 0,
+            "tool_activity", "nexus_claude_steer",
+            {"turn_operation_id": target, "interrupt_request_id": operation.operation_id, "stage": stage},
+            operation_id=operation.operation_id))
+        async with self._event_changed:
+            self._event_changed.notify_all()
+        if self._event_sink is not None:
+            self._schedule_sink(session, binding)
+
+    async def _verify_terminal_submission(self, binding, operation, context):
+        """A native hook can proceed only while the exact durable send is in flight."""
+        key = OperationKey(context.server_id, context.executor_id, operation.operation_id)
+        receipt = await self._journal.get_receipt(key)
+        interrupt = operation.action == "turn.interrupt"
+        try:
+            self._check_drain_admission(operation.action)
+            self._check_r4_context(context, operation.action, operation.session_id)
+            current = self._session(operation.session_id, context, require_live_lease=not interrupt)
+            binding.effect_fence.check("interrupt" if interrupt else "send_turn")
+        except (CoreError, EffectNotSent):
+            return False
+        return (current is binding and receipt is not None
+                and receipt.intent_hash == intent_hash(operation, context)
+                and receipt.session_id == operation.session_id and receipt.stage == "SUBMISSION_STARTED"
+                and receipt.possible_effect and not receipt.retry_safe)
+
     async def _pump(self, session: SessionKey, binding: _Session) -> None:
         try:
             binding.pump_started.set()
             async for event in binding.native.events():
+                binding.pump_pending = True
+                self._drain_event_revision += 1
                 if (event.session_id != session.session_id or
                         event.server_id != session.server_id or
                         event.executor_id != session.executor_id or
@@ -2868,6 +3382,12 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                                 binding.pending_native_requests[json.dumps(request_id)] = encoded
                 if (event.payload.get("delivery_phase") == "terminal" and
                         event.category == "turn_state"):
+                    submitter = getattr(binding.native, "terminal_submission", None)
+                    if (binding.adapter_id == "claude_stream" and submitter is not None and event.operation_id
+                            and event.payload.get("delivery_outcome") in ("success", "failed", "interrupted")):
+                        from .native.claude_terminal_submission import ClaudeTerminalSubmission
+                        if type(submitter) is ClaudeTerminalSubmission:
+                            submitter.confirm_terminal(event.operation_id)
                     if self._capacity_enabled and event.operation_id:
                         await self._owned_slots.finish_turn_slot(
                             OperationKey(session.server_id, session.executor_id, event.operation_id),
@@ -2882,6 +3402,8 @@ class LocalRuntimeCore(R4LeaseRuntime, CloseRuntimeMixin):
                     self._event_changed.notify_all()
                 if self._event_sink is not None:
                     self._schedule_sink(session, binding)
+                binding.pump_pending = False
+                self._drain_event_revision += 1
         except asyncio.CancelledError:
             # Unexpected watcher cancellation (RC-04-04): outside a
             # Core-initiated close this is an observation loss, not a

@@ -1,4 +1,13 @@
-# Core API (`0.0.13`)
+# Core API (`0.0.17`)
+
+## External participant configuration
+
+The separate `nexus_connector_core.participant_config` module exposes
+`ParticipantClientConfig`, `PARTICIPANT_CONFIG_REVISION`,
+`participant_client_config`, `export_participant_config`,
+`plan_participant_config` and `plan_participant_removal`.
+See [participant configuration](participant-config.md) for the pure contract,
+ownership rules and the host's credential/persistence responsibilities.
 
 ## Runtime automation
 
@@ -48,7 +57,11 @@ adapter modules and `CopiedAdapterFactory` are not a public host API.
 | `DiscoveryRequest`, `Inventory`, `InstallationCandidate` | Discover or pass explicitly selected local native candidates; discovery is not qualification. |
 | `LaunchIntent`, `PreparedLaunch`, `OpenOperation` | Prepare a selected managed launch and open a session. `open` revalidates binary/profile/root before native effect. |
 | `TurnOperation`, `ControlOperation`, `CloseOperation` | Submit text, interrupt/steer a targeted turn, or close an owned session. Steer targeting is adapter-specific (see below). Use a new operation ID for each new intent. |
-| `CodexResumeGrant` | Public trusted-host resume contract for binding one stored Codex thread to one open (C2/R09). Construct from this package; the bridge validates the exact type and every binding field. |
+| `CodexResumeGrant` | Trusted-host proof for opening one exact saved Codex thread. An `OpenOperation` with `resume_thread_id` requires a matching grant before environment resolution and binds the target to the operation and R4 receipt. |
+| `ClaudeTerminalFreshGrant` | Trusted-host proof for opening a new managed Claude terminal. It binds an absolute state directory and the reviewed profile to the session, workspace, owner generation and authorization revisions. The host supplies `require_current` to recheck that authority. |
+| `ClaudeTerminalResumeGrant` | Trusted-host proof for resuming one exact saved Claude session after its exclusive owner retires. It binds the saved history to the reviewed profile, workspace, owner generation and authorization revisions. The host supplies `require_current` to recheck that authority. |
+| `reviewed_claude_terminal_candidate` | Checks whether the candidate is the reviewed Claude stream build on Windows. Opening the terminal also requires the reviewed launch profile, process ownership and a current host grant. |
+| `CodexRolloutEvidence` | Private host record for the exact rollout under the engine's state home. It includes the file identity, size and SHA-256 digest. |
 | `NativeApprovalOperation` | Host-authorized response to one pending Codex/Claude native approval or input request. The host passes the redacted event's `native_approval` projection; the adapter checks it against its original in-memory request. |
 | `Operation`, `OperationKey`, `OperationReceipt`, `intent_hash`, `submit_frame_intent_hash` | Semantic intent identity and namespace-scoped durable receipt. Reuse an operation ID only for the identical intent. |
 | `SessionKey`, `RuntimeSnapshot`, `ReconcileRequest`, `ReconcileReport` | Namespace-scoped inspection and recovery queries. A missing process-local handle yields unknown ownership, not proof of stop. |
@@ -67,7 +80,7 @@ adapter modules and `CopiedAdapterFactory` are not a public host API.
 
 `LocalRuntimeCore` implements `discover`, `prepare`, `open`, `submit`,
 `control`, `decide_native_approval`, `events`, `acknowledge_events`, `compact_events`, `storage_status`,
-`checkpoint_wal`, `inspect`, `claimed_sessions`, `process_birth`,
+`checkpoint_wal`, `inspect`, `claimed_sessions`, `drain_status`, `process_birth`,
 `observe_process_birth`, `persisted_lease`, `reconcile`, `close`, `shutdown`, `renew_lease` and
 `revoke_lease` as defined in `RuntimeCore`. `events` is an async iterator; the
 other public operations above are awaited. `acknowledge_events` is for a
@@ -76,6 +89,42 @@ The local constructor's `reconnect_fence_seconds` bounds the wait for pending
 session native sends before `renew_lease`/`revoke_lease` can report a
 successful generation or revocation update; a busy error leaves that update
 unapplied.
+
+`begin_drain()` and `drain_revision()` are synchronous owner-loop methods. The
+first fences new productive admission without interrupting admitted work; the
+second returns the current activity revision without I/O. `await drain_status()`
+returns bounded `state`, `quiescent`, `resources`, `activity_revision` and
+`owned_sessions` metadata. Missing or incomplete evidence remains `UNKNOWN`.
+The exported `combine_drain_status` helper is only for owners sharing
+one journal; the host rechecks every revision after awaits. Independent journals
+must not be combined. See [cooperative service drain](lifecycle.md)
+for ownership retention and the separate explicit containment decision.
+
+`NativeSessionTarget` describes the exact opening operation, adapter, native
+adapter session and stream epoch. `prove_live_native_session` returns
+`NativeSessionOwnerProof` after checking the current lease, retained opening
+receipt, owned slot and operating-system process birth. This observation is
+for trusted hosts. They authorize the human presentation separately.
+
+`read_live_codex_thread` checks the same owner before and after reading the
+exact registered Codex thread. It returns bounded metadata and leaves the
+engine subscription, work and lease intact. The Core adapter session ID and
+the Codex thread ID are distinct.
+
+`read_live_codex_rollout` uses the same ownership checks and returns
+`NativeSessionOwnerProof` with `CodexRolloutEvidence` when the owned Codex
+thread is idle and its exact workspace-bound rollout is available. A busy
+thread, a pending native request or unavailable file returns no evidence.
+Keep the state home, relative path and native thread ID on the executing host.
+Before issuing a resume grant, the host separately verifies retirement,
+rechecks the file and obtains authority for the successor.
+
+When the engine reports all supported startup fields, the result also contains
+`viewer_context`. The adapter obtains the current rollout identity and version
+from the exact thread and requires its working directory and provider to match
+the private opening record. Older or incomplete replies retain the basic
+metadata. The context excludes transcript, instructions and account data. Hosts
+still qualify the viewer build and enforce presentation authorization.
 
 `context_observation_supported(SessionKey)` reports optional, observed support
 on a live owned session. `observe_context(SessionKey, envelope, guard=...)` is a
