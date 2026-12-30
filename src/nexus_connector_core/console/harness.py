@@ -19,6 +19,8 @@ HARNESS_LABELS = {"claude_code": "Claude Code", "codex": "Codex", "antigravity":
 #: They give an identity to each session themselves. A small program of Nexus runs
 #: beside them, because they cannot do all of the work with arguments alone.
 WITH_COMPANION = frozenset({"codex", "antigravity"})
+#: They can leave out every tool of their own. A test reads what they offer to the model.
+ONLY_NEXUS = frozenset({"claude_code", "pi"})
 #: Versions that were used with this Nexus version. Another version also works
 #: when it connects once on this machine. Until then the page shows a note.
 TESTED_VERSIONS = {"claude_code": frozenset({"2.1.358"}), "codex": frozenset({"0.180.0"}),
@@ -78,6 +80,9 @@ class Launch:
     readable: tuple[str, ...] = ()
     #: The project whose files came from Nexus on another computer.
     received: str | None = None
+    #: The harness has the Nexus tools and nothing else: no terminal, no files, and none of
+    #: the settings, instructions and connections of the person.
+    only_nexus: bool = False
 
     def __post_init__(self) -> None:
         """A launch can arrive from another computer, and its values become arguments."""
@@ -89,6 +94,8 @@ class Launch:
             raise _invalid("A console needs full paths.")
         if not all(item is None or CONVERSATION.fullmatch(item) for item in (self.session, self.copied_from)):
             raise _invalid("The conversation is not valid.")
+        if self.only_nexus and (self.harness not in ONLY_NEXUS or not self.tools or not self.turn):
+            raise _invalid("This harness cannot work with the Nexus tools alone.", supported=sorted(ONLY_NEXUS))
 
 
 def _invalid(message: str, **details) -> ConsoleError:
@@ -206,6 +213,8 @@ def harness_arguments(launch: Launch, *, extension: str | None = None) -> tuple[
             arguments += ["--effort", launch.thinking]
         if tools:
             arguments += ["--mcp-config", _CLAUDE_MCP, "--allowedTools", f"mcp__{MCP_SERVER}__*"]
+        if launch.only_nexus:
+            arguments += ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"]
     elif launch.harness == "pi":
         arguments = ["--print"] if turn else []
         # Pi opens the session with this identity, or creates it.
@@ -215,6 +224,9 @@ def harness_arguments(launch: Launch, *, extension: str | None = None) -> tuple[
             arguments += ["--extension", extension]
         if launch.thinking:
             arguments += ["--thinking", launch.thinking]
+        if launch.only_nexus:  # The extension of Nexus still works, because it is named above.
+            arguments += ["--tools", f"mcp__{MCP_SERVER.replace('-', '_')}__*", "--extension", "builtin:mcp",
+                          "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"]
     else:
         raise _invalid("Choose one of the supported harnesses.", supported=sorted(HARNESS_LABELS))
     if launch.model:
@@ -222,7 +234,7 @@ def harness_arguments(launch: Launch, *, extension: str | None = None) -> tuple[
     if launch.permission_mode:
         arguments += ["--permission-mode", launch.permission_mode]
     if launch.system:
-        arguments += ["--append-system-prompt", launch.system]
+        arguments += ["--system-prompt" if launch.only_nexus else "--append-system-prompt", launch.system]
     return tuple(arguments)
 
 

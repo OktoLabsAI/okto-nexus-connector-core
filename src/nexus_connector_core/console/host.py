@@ -223,6 +223,8 @@ class ConsoleHost:
         if launch.tools:
             address, key = self._tools.issue(launch.agent_id)
             environment |= {"OKTO_CONSOLE_URL": address, "OKTO_CONSOLE_KEY": key}
+            if launch.only_nexus:
+                environment["OKTO_CONSOLE_ONLY"] = "1"
             if not launch.turn:
                 environment |= self.inboxes.prepare(launch.agent_id)
         return (*self.installed.command(launch.harness, program), *arguments), environment, key

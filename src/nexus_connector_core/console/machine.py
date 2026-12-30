@@ -25,11 +25,15 @@ from .link import Peer, Wire
 #: Nothing asks for an answer or for a copied file after this time.
 _KEEP_SECONDS = 30 * 24 * 3600
 _TURN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-_LAUNCH = {item.name for item in fields(Launch)}
+#: ``only_nexus`` stays on the computer of Nexus. An earlier Connector would also refuse a name that it does not know.
+_LAUNCH = {item.name for item in fields(Launch)} - {"only_nexus"}
 
 
 def launch_values(launch: Launch) -> dict[str, Any]:
-    return asdict(launch) | {"readable": list(launch.readable)}
+    if launch.only_nexus:
+        raise ConsoleError(VALIDATION_ERROR, "This session runs only on the computer of Nexus.")
+    values = asdict(launch) | {"readable": list(launch.readable)}
+    return {name: values[name] for name in values if name in _LAUNCH}
 
 
 def read_launch(values: dict[str, Any]) -> Launch:

@@ -4,9 +4,10 @@ import {writeFileSync} from "node:fs";
 
 export default function (pi: any) {
   const {OKTO_CONSOLE_URL: url, OKTO_CONSOLE_SESSION: report, OKTO_CONSOLE_INBOX: inbox,
-    OKTO_CONSOLE_PYTHON: python, OKTO_CONSOLE_RECEIVER: receiver} = process.env;
+    OKTO_CONSOLE_PYTHON: python, OKTO_CONSOLE_RECEIVER: receiver, OKTO_CONSOLE_ONLY: only} = process.env;
   if (url) {
-    pi.registerMcpServer("okto-nexus-agent", {url, headers: {"x-api-key": "${OKTO_CONSOLE_KEY}"}});
+    // Without the tools of Pi, the model needs these ones in its list.
+    pi.registerMcpServer("okto-nexus-agent", {url, headers: {"x-api-key": "${OKTO_CONSOLE_KEY}"}, ...(only ? {exposure: "direct"} : {})});
   }
 
   // Nexus shows whether this agent works, and what the person asked last.
