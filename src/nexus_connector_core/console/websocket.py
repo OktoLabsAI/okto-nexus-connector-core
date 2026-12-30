@@ -1,4 +1,4 @@
-"""A connection of the ``websockets`` package as a ``Wire``. The application installs that package."""
+"""A connection of the ``websockets`` package as a ``Wire``."""
 
 from __future__ import annotations
 

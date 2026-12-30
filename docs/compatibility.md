@@ -2,7 +2,7 @@
 
 Current package version `0.0.18` adds `nexus_connector_core.console`: the terminals, answers and sessions of a
 persistent agent, and the connection that lends them to a Nexus on another computer. It needs a POSIX system. The
-connection needs the `websockets` package, which the application installs. Protocol 1 of that connection is separate
+connection uses the `websockets` package. Protocol 1 of that connection is separate
 from the R4 protocol. Version `0.0.17` shows the delivery body in the native Pi renderer.
 Version `0.0.16` added trusted-host owner and Codex thread metadata observations. Native terminal presentation requires separate transport and
 adapter qualification. Core and R4 protocol revisions remain unchanged.
