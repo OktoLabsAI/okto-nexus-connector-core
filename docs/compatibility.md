@@ -1,6 +1,8 @@
 # Version and platform compatibility
 
-Current package version `0.0.18` adds `nexus_connector_core.console`: the terminals, answers and sessions of a
+Current package version `0.0.19` can start a harness that has the Nexus tools and nothing else (`Launch.only_nexus`).
+This session runs only on the computer of Nexus, so an earlier Connector still understands every request.
+Version `0.0.18` added `nexus_connector_core.console`: the terminals, answers and sessions of a
 persistent agent, and the connection that lends them to a Nexus on another computer. It needs a POSIX system. The
 connection uses the `websockets` package. Protocol 1 of that connection is separate
 from the R4 protocol. Version `0.0.17` shows the delivery body in the native Pi renderer.
