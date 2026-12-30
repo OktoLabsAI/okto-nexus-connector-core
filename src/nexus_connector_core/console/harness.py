@@ -20,7 +20,7 @@ HARNESS_LABELS = {"claude_code": "Claude Code", "codex": "Codex", "antigravity":
 #: beside them, because they cannot do all of the work with arguments alone.
 WITH_COMPANION = frozenset({"codex", "antigravity"})
 #: They can leave out every tool of their own. A test reads what they offer to the model.
-ONLY_NEXUS = frozenset({"claude_code", "pi"})
+ONLY_NEXUS = frozenset({"claude_code", "codex", "pi"})
 #: Versions that were used with this Nexus version. Another version also works
 #: when it connects once on this machine. Until then the page shows a note.
 TESTED_VERSIONS = {"claude_code": frozenset({"2.1.358"}), "codex": frozenset({"0.180.0"}),
@@ -181,7 +181,7 @@ def _companion_request(launch: Launch) -> dict:
         settings = {"agentMode": "", "toolPermission": "request-review"} if launch.permission_mode == "manual" else {}
     return {"turn": launch.turn, "keep": launch.session is not None, "session": launch.session if launch.resume else None,
             "copy": launch.copied_from, "tools": launch.tools, "instructions": launch.system, "options": options,
-            "settings": settings, "readable": list(launch.readable)}
+            "settings": settings, "readable": list(launch.readable), "only": launch.only_nexus}
 
 
 def harness_arguments(launch: Launch, *, extension: str | None = None) -> tuple[str, ...]:

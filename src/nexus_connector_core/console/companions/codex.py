@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -95,6 +96,31 @@ def _nexus(request: dict) -> list[str]:
     return _setting("mcp_servers.okto-nexus-agent",
                     f'{{url={_toml(os.environ["OKTO_CONSOLE_URL"])},env_http_headers={{"x-api-key"="OKTO_CONSOLE_KEY"}},'
                     'default_tools_approval_mode="approve"}')
+
+
+#: What Codex brings with it. The session of the Administrator has the Nexus tools only.
+_OWN_FEATURES = ("shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "computer_use",
+                 "image_generation", "in_app_browser", "multi_agent", "plugins", "remote_plugin", "hooks", "goals",
+                 "view_image", "tool_suggest", "skill_mcp_dependency_install", "code_mode_host", "sleep_tool",
+                 "workspace_dependencies", "in_app_local_automation", "external_agent_memory_import")
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _alone(program: str) -> list[str]:
+    """Turn off the tools of Codex and each connection of the person. Without a sure answer, nothing starts."""
+    try:
+        done = subprocess.run([program, "mcp", "list", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=_SECONDS, check=True)
+        names = [item["name"] for item in json.loads(done.stdout)]
+        if not all(_PLAIN_NAME.fullmatch(name) for name in names):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise Refused("Codex did not tell which other MCP servers it has, so this session cannot start.") from None
+    return [*(item for name in _OWN_FEATURES for item in ("--disable", name)),
+            *_setting("sandbox_mode", '"read-only"'), *_setting("approval_policy", '"never"'),
+            *_setting("web_search", '"disabled"'), *_setting("project_doc_max_bytes", "0"),
+            *(item for name in names if name != "okto-nexus-agent"
+              for item in _setting(f"mcp_servers.{name}.enabled", "false"))]
 
 
 #: Without a terminal, nobody can say yes. Codex then continues without the permission.
@@ -210,7 +236,8 @@ def _open(server: Server, request: dict) -> str:
     """Start, continue or copy a conversation, with the present settings of the agent."""
     earlier = request["session"] or request["copy"]
     if earlier is None:
-        return server.ask("thread/start", cwd=os.getcwd(), ephemeral=not request["keep"])["thread"]["id"]
+        told = {"developerInstructions": request["instructions"]} if request["only"] else {}
+        return server.ask("thread/start", cwd=os.getcwd(), ephemeral=not request["keep"], **told)["thread"]["id"]
     # A conversation keeps the settings of its last turn. It must get what a new one would get now.
     new = server.ask("thread/start", cwd=os.getcwd(), ephemeral=True)
     server.ask("thread/unsubscribe", threadId=new["thread"]["id"])
@@ -405,11 +432,13 @@ def main() -> int:
         write_private(os.environ["OKTO_COMPANION_TEXT"],
                       "These are the present instructions of Okto Nexus for this session. They replace earlier ones.\n\n"
                       + request["instructions"])
-        hooks = _hooks(request)
+        hooks = {} if request["only"] else _hooks(request)
         # The terminal of Codex cannot change permissions when it resumes, so the server gets all settings.
         settings = [*_hook_settings(hooks), *_trust(program, hooks)]
         for name, value in request["settings"].items():
             settings += _setting(name, _toml(value))
+        if request["only"]:
+            settings += _alone(program)
         return (turn if request["turn"] else terminal)(program, request, folder, settings)
     except Refused as error:
         print(error, file=sys.stderr)
