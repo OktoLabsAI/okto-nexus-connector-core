@@ -15,10 +15,19 @@ import zipfile
 from pathlib import Path
 
 
+COMPANIONS = "nexus_connector_core/console/companions/"
+COMPANION_FOLDER = "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))"
+
+
 def verify_import_boundaries(source: bytes | str, name: str) -> None:
     """Fail on application imports or undeclared third-party wheel imports."""
     tree = ast.parse(source, filename=name)
-    allowed_external = {"rfc8785", "jsonschema", "mcp", "anyio"}
+    allowed_external = {"rfc8785", "jsonschema", "mcp", "anyio", "websockets"}
+    # A companion runs alone, in a Python without packages (``-I -S``). It may
+    # reach the file beside it, through its own folder inside the wheel.
+    companion = COMPANIONS in name.replace("\\", "/")
+    if companion:
+        allowed_external.add("common")
 
     def dotted(expression: ast.expr) -> str:
         if isinstance(expression, ast.Name):
@@ -46,6 +55,8 @@ def verify_import_boundaries(source: bytes | str, name: str) -> None:
         call = dotted(node.func)
         if call in {"sys.path.append", "sys.path.insert", "sys.path.extend",
                     "sys.path.__setitem__"}:
+            if companion and ast.unparse(node) == COMPANION_FOLDER:
+                continue
             raise RuntimeError(f"runtime import-path mutation inside wheel: {name}")
         if call.endswith((".spec_from_file_location", ".SourceFileLoader",
                           ".run_path")):
@@ -163,6 +174,7 @@ from nexus_connector_core.config_document import plan_json_entry, plan_json_entr
 from nexus_connector_core.config_persistence import apply_json_plan_file, apply_toml_plan_file
 from nexus_connector_core.frame_codec import decode_frame, encode_frame
 from nexus_connector_core.harness_config import direct_http_config, harness_http_template, render_codex_toml_fragment
+from nexus_connector_core.console import host, link, pairing, remote, websocket
 folder = files('nexus_connector_core.contracts.nxl.v1')
 codex_schema = files('nexus_connector_core.native').joinpath('codex_app_server_0_157_0.schemas.json')
 assert hashlib.sha256(codex_schema.read_bytes()).hexdigest() == '2719fccd25a97a7ce355497ca5e9123a63f6dce7f9f83724a5b73fd927811f59'

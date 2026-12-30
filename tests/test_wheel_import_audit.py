@@ -12,6 +12,7 @@ def test_wheel_import_audit_accepts_stdlib_core_and_declared_dependencies():
         "import asyncio\nfrom nexus_connector_core.models import CoreError\n"
         "import rfc8785\nfrom jsonschema import Draft202012Validator\n"
         "import anyio\nfrom mcp.shared.session import SessionMessage\n"
+        "from websockets.exceptions import WebSocketException\n"
         "from .native import registry\n", "sample.py")
 
 
@@ -56,3 +57,29 @@ def test_guardian_uses_package_abi_and_passes_unchanged_import_audit():
     verify_import_boundaries(path.read_bytes(), str(path))
     namespace = run_path(str(path))
     assert namespace['load_abi']() is macos_abi
+
+
+def test_every_file_of_the_package_passes_the_import_audit():
+    source = Path(__file__).resolve().parents[1] / "src"
+    files = sorted(source.rglob("*.py"))
+    assert len(files) > 50
+    for path in files:
+        verify_import_boundaries(path.read_bytes(), path.relative_to(source).as_posix())
+
+
+OWN_FOLDER = "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nfrom common import Inbox\n"
+
+
+def test_only_a_companion_reaches_the_file_beside_it():
+    companion = "nexus_connector_core/console/companions/sample.py"
+    verify_import_boundaries(OWN_FOLDER, companion)
+    with pytest.raises(RuntimeError, match="undeclared"):
+        verify_import_boundaries("from common import Inbox", "nexus_connector_core/console/sample.py")
+    with pytest.raises(RuntimeError, match="undeclared"):
+        verify_import_boundaries("import other", companion)
+    for source in ("import sys\nsys.path.insert(0, '/tmp')", "import os, sys\nsys.path.insert(0, os.getcwd())",
+                   "import os, sys\nsys.path.append(os.path.dirname(os.path.abspath(__file__)))"):
+        with pytest.raises(RuntimeError, match="import-path"):
+            verify_import_boundaries(source, companion)
+    with pytest.raises(RuntimeError, match="import-path"):
+        verify_import_boundaries("import os, sys\n" + OWN_FOLDER.splitlines()[1], "nexus_connector_core/console/sample.py")
