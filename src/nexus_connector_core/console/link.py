@@ -18,15 +18,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .errors import CONFLICT, UNREACHABLE, ConsoleError
+from .errors import CONFLICT, CONTENT_TOO_LARGE, UNREACHABLE, ConsoleError
 
 #: Two sides with different numbers do not understand each other.
 PROTOCOL = 1
 PING_SECONDS = 15.0
-#: Nothing arrived for this long, not even a ping. The connection is gone.
+#: Nothing arrived for this long, not even a ping or a part of a message. The connection is gone.
 SILENT_SECONDS = 30.0
 #: How long a question of a person waits for the connection to return.
 PATIENCE_SECONDS = 30.0
+#: A longer one would end the connection, and again after each new one.
 MAX_MESSAGE = 32 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
@@ -35,14 +36,21 @@ class LinkLost(Exception):
     """The connection ended."""
 
 
+def _text(message: dict) -> str:
+    text = json.dumps(message)
+    if len(text) > MAX_MESSAGE:
+        raise ConsoleError(CONTENT_TOO_LARGE, "This is too large for the connection between the two computers.")
+    return text
+
+
 class Wire(Protocol):
     """One connection that carries text messages in order."""
 
     async def send(self, text: str) -> None:
         """Raises ``LinkLost``."""
 
-    async def receive(self) -> str:
-        """Raises ``LinkLost``. It can be cancelled without a loss."""
+    async def receive(self, silence: float | None = None) -> str:
+        """Raises ``LinkLost``, or ``TimeoutError`` when nothing arrived for ``silence`` seconds."""
 
     def abort(self) -> None:
         """End it now, without a farewell that could wait."""
@@ -118,12 +126,10 @@ class Peer:
                 question.sent = True
                 await self._send(question.message)
             while True:
-                async with asyncio.timeout(SILENT_SECONDS):
-                    text = await wire.receive()
-                self._receive(json.loads(text))
+                self._receive(json.loads(await wire.receive(SILENT_SECONDS)))
         except (LinkLost, TimeoutError):
             pass
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             _LOG.warning("%s sent a message that is not valid. The connection starts again.", self.name)
         finally:
             beat.cancel()
@@ -204,7 +210,7 @@ class Peer:
         asked_by = self._other
         try:
             answer = {"answer": number, "result": await self._serve(op, given)}
-            json.dumps(answer)
+            _text(answer)
         except ConsoleError as error:
             answer = {"answer": number, "error": [error.code, error.message, error.details]}
         except Exception:
@@ -229,7 +235,7 @@ class Peer:
         """``patience`` counts only without a connection. ``None`` waits for as long as it takes."""
         self._number += 1
         number = self._number
-        question = _Question(json.dumps({"ask": number, "op": op, "with": given}),
+        question = _Question(_text({"ask": number, "op": op, "with": given}),
                              asyncio.get_running_loop().create_future(), patience)
         self._questions[number] = question
         try:

@@ -8,15 +8,20 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
+from .activity import OFF, OPEN, STATES
 from .errors import UNREACHABLE, ConsoleError
 from .harness import Launch
 from .link import Peer, Wire
 from .machine import launch_values
+from .terminals import VIEWER_BYTES
 
 #: One part of a file. A larger one would hold back what a person types.
 FILE_PART = 256 * 1024
 _LOOK_SECONDS = 3.0
+#: The year 5138. Later ones, and those that are no number, are not a time.
+_LAST_TIME = 1e11
 
 
 class RemoteViewer:
@@ -29,10 +34,14 @@ class RemoteViewer:
         self.key: str | None = None
         self.position: int | None = None
         self._queue: asyncio.Queue = asyncio.Queue()
+        self._pending = 0
         self._away = False
 
     async def read(self) -> bytes | dict:
-        return await self._queue.get()
+        item = await self._queue.get()
+        if isinstance(item, bytes):
+            self._pending -= len(item)
+        return item
 
     def write(self, data: bytes) -> None:
         self._host.send(self, "input", data=base64.b64encode(data).decode())
@@ -51,6 +60,11 @@ class RemoteViewer:
             self._queue.put_nowait({"type": "waiting"})
 
     def output(self, data: bytes) -> None:
+        if self._pending + len(data) > VIEWER_BYTES:  # As for a window on this computer.
+            self.detach()
+            self._queue.put_nowait({"type": "lagged"})
+            return
+        self._pending += len(data)
         self.position += len(data)
         self._queue.put_nowait(data)
 
@@ -74,6 +88,7 @@ class RemoteHost:
         self._viewers: dict[int, RemoteViewer] = {}
         self._number = 0
         self._sending: set[asyncio.Task] = set()
+        self._copying: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
 
     @property
     def name(self) -> str:
@@ -98,7 +113,7 @@ class RemoteHost:
 
     def _told(self, message: dict) -> None:
         if "terminals" in message:
-            self._terminals = dict(message["terminals"])
+            self._terminals = {str(agent_id): receives is True for agent_id, receives in message["terminals"].items()}
             self._changed()
         elif "stream" in message and (viewer := self._viewers.get(message["stream"])) is not None:
             if "event" in message:
@@ -130,7 +145,14 @@ class RemoteHost:
 
     def _here(self, epoch: float | None) -> float | None:
         """A time of the other clock, on this one."""
-        return None if epoch is None else epoch + self.peer.behind
+        if epoch is None:
+            return None
+        if not isinstance(epoch, (int, float)) or not 0 <= epoch + self.peer.behind < _LAST_TIME:
+            raise self._strange()
+        return epoch + self.peer.behind
+
+    def _strange(self) -> ConsoleError:
+        return ConsoleError(UNREACHABLE, f"{self.name} sent an answer that is not valid.", {"offline": True})
 
     async def harnesses(self):
         return await self._look("harnesses") if self.online else {}
@@ -161,12 +183,19 @@ class RemoteHost:
         return facts
 
     async def overview(self, agents):
-        found = await self._look("overview", agents=agents)
-        for state in found.values():
-            state["since"] = self._here(state["since"])
-            for item in (state["typed"], state["entered"]):
-                if item:
-                    item[1] = self._here(item[1])
+        told = await self._look("overview", agents=agents)
+        try:  # This goes into one list with the agents of the other computers.
+            found = {agent_id: told[agent_id] for agent_id in agents if agent_id in told}
+            for state in found.values():
+                if (state["state"] not in (*STATES, OPEN, OFF) or not isinstance(state["open"], (str, type(None)))
+                        or not all(isinstance(item, str) for item in state["kept"])):
+                    raise self._strange()
+                state["since"] = self._here(state["since"])
+                for item in (state["typed"], state["entered"]):
+                    if item:
+                        item[0], item[1] = str(item[0]), self._here(item[1])
+        except (KeyError, TypeError, AttributeError, IndexError) as error:
+            raise self._strange() from error
         return found
 
     async def opened(self, agent_id):
@@ -232,14 +261,19 @@ class RemoteHost:
         await self.peer.ask("turn_taken", {"turn": turn}, patience=None)
 
     async def turn_stop(self, turn: str) -> None:
-        await self.peer.ask("turn_stop", {"turn": turn})
+        """A computer that is away stops it when it returns."""
+        await self.peer.ask("turn_stop", {"turn": turn}, patience=None)
 
     # -- files -----------------------------------------------------------
 
     async def send_file(self, place: str, item: str, name: str, path: str) -> str:
         """Copy a file of this computer. Returns its path on the other one."""
+        lock = self._copying.setdefault((place, item, name), asyncio.Lock())
+        async with lock:  # Two agents can receive the same file at the same time.
+            return await self._copy({"place": place, "item": item, "name": name}, path)
+
+    async def _copy(self, where: dict[str, str], path: str) -> str:
         size = await asyncio.to_thread(lambda: os.stat(path).st_size)
-        where = {"place": place, "item": item, "name": name}
         known = await self.peer.ask("has_file", {**where, "size": size})
         if known is not None:
             return known

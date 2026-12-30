@@ -8,7 +8,7 @@ import pytest_asyncio
 from console_pair import Pair
 
 from nexus_connector_core.console import link, pairing
-from nexus_connector_core.console.errors import NOT_FOUND, UNREACHABLE, ConsoleError
+from nexus_connector_core.console.errors import CONTENT_TOO_LARGE, NOT_FOUND, UNREACHABLE, ConsoleError
 from nexus_connector_core.console.link import LinkLost, Peer
 
 pytestmark = pytest.mark.asyncio
@@ -167,6 +167,21 @@ async def test_a_message_that_is_not_valid_ends_only_the_connection(pair):
     assert await pair.nexus.peer.ask("a", {}) == {"op": "a"}
 
 
+async def test_a_message_that_is_too_large_is_refused_and_the_connection_stays(pair, monkeypatch):
+    monkeypatch.setattr(link, "MAX_MESSAGE", 1000)
+    with pytest.raises(ConsoleError) as question:
+        await pair.nexus.peer.ask("a", {"text": "\u00e9" * 200})  # In JSON, each one has six letters.
+    assert question.value.code == CONTENT_TOO_LARGE and not pair.nexus.peer._questions
+
+    async def much(op, given):
+        return "x" * 1000
+
+    pair.machine.peer._serve = much
+    with pytest.raises(ConsoleError) as answer:
+        await pair.nexus.peer.ask("a", {})
+    assert answer.value.code == CONTENT_TOO_LARGE and pair.nexus.peer.connected.is_set()
+
+
 async def test_the_pairing_code_changes_with_every_part():
     from nexus_connector_core.console.pairing import digest, pairing_code, valid_name
 
@@ -214,3 +229,29 @@ async def test_a_refusal_says_why_and_a_strange_answer_ends_the_connection():
     for strange in ({}, {"welcome": 1}, {"allowed": "studio"}):
         with pytest.raises(LinkLost):
             await pairing.enter(_Script(strange), token="t", boot="b", about={})
+
+
+async def test_what_arrives_before_the_person_confirmed_is_never_shown():
+    async def show(name, code):
+        raise AssertionError(name)
+
+    copy = "studio?" + "\n" * 80 + "  studio   ABC-DEF\n\nDoes Nexus show the code ABC-DEF for studio?"
+    for wanted, given in ((None, copy), (None, "ABC-DEF"), (None, "abc-def"), ("studio", copy), ("studio", "other"), (None, "a b")):
+        wire = _Script({"number": "n"}, {"wait": given}, {"allowed": given})
+        with pytest.raises(LinkLost):
+            await pairing.ask_to_join(wire, certificate="c", token="t", about={"name": wanted}, show=show)
+    with pytest.raises(pairing.Refused) as refused:
+        await pairing.ask_to_join(_Script({"refused": "x\n" * 99, "message": "No.\n\x1b[2J" + "y" * 999}), certificate="c", token="t",
+                                  about={"name": None}, show=show)
+    assert "\n" not in refused.value.message and "\x1b" not in refused.value.message and len(refused.value.message) == 400
+
+
+async def test_the_name_does_not_change_after_the_person_confirmed_it():
+    async def show(name, code):
+        pass
+
+    with pytest.raises(LinkLost):
+        await pairing.ask_to_join(_Script({"number": "n"}, {"wait": "studio"}, {"allowed": "other"}), certificate="c", token="t",
+                                  about={"name": None}, show=show)
+    with pytest.raises(LinkLost):
+        await pairing.enter(_Script({"welcome": "a\nb", "boot": "b"}), token="t", boot="b", about={})

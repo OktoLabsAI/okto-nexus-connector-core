@@ -7,8 +7,12 @@ Nexus, so it must not trust a stranger that answers for Nexus. From then on the
 computer accepts only that certificate, and Nexus accepts the token of that computer.
 
 The code depends on the certificate, the token and one number of each side. The
-computer binds itself to its number before it sees the one of Nexus, so somebody
-between them has one try in 2^30 to show the same code twice.
+computer binds itself to its number before it sees the one of Nexus, so each try of
+somebody between them to show the same code twice succeeds once in 2^30. That side
+knows the result before a person sees anything, so Nexus must count the tries.
+
+Until the person confirmed the code, everything that arrives here can come from that
+somebody. The computer shows nothing of it except a valid name.
 
 Messages, each one a JSON object. A new computer:
 
@@ -46,6 +50,7 @@ CLOSED = "closed"
 #: One step of the other side. A person has more time.
 STEP_SECONDS = 15.0
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+_CODE = re.compile(r"[A-Z0-9]{3}-[A-Z0-9]{3}", re.IGNORECASE)
 #: Without letters that look like a number.
 _LETTERS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 
@@ -86,6 +91,18 @@ class Refused(Exception):
 # -- the side of the computer ----------------------------------------------
 
 
+def _one_line(text: object) -> str:
+    return "".join(letter if letter.isprintable() else " " for letter in str(text)[:400])
+
+
+def _given_name(message: dict, key: str, wanted: str | None) -> str:
+    """The person reads this name beside the code, so it cannot be a text or another code."""
+    name = message[key]
+    if not valid_name(name) or (name != wanted if wanted else _CODE.fullmatch(name)):
+        raise LinkLost("Nexus sent a name that is not valid.")
+    return name
+
+
 async def _step(wire, name: str, *, seconds: float | None = STEP_SECONDS) -> Any:
     try:
         async with asyncio.timeout(seconds):
@@ -93,7 +110,7 @@ async def _step(wire, name: str, *, seconds: float | None = STEP_SECONDS) -> Any
     except TimeoutError as error:
         raise LinkLost("Nexus did not answer.") from error
     if "refused" in message:
-        raise Refused(str(message["refused"]), str(message.get("message")))
+        raise Refused(str(message["refused"])[:40], _one_line(message.get("message")))
     if not isinstance(message.get(name), str):
         raise LinkLost("Nexus sent a message that is not valid.")
     return message
@@ -106,13 +123,15 @@ async def ask_to_join(wire, *, certificate: str, token: str, about: dict[str, An
     await wire.send_object({"hello": PROTOCOL, **about, "pair": digest(token), "promise": digest(number)})
     theirs = (await _step(wire, "number"))["number"]
     await wire.send_object({"number": number})
-    name = (await _step(wire, "wait"))["wait"]
+    name = _given_name(await _step(wire, "wait"), "wait", about.get("name"))
     await show(name, pairing_code(certificate=certificate, token_hash=digest(token), computer=number, nexus=theirs))
-    return (await _step(wire, "allowed", seconds=None))["allowed"]
+    return _given_name(await _step(wire, "allowed", seconds=None), "allowed", name)
 
 
 async def enter(wire, *, token: str, boot: str, about: dict[str, Any]) -> tuple[str, str]:
     """``(the name of this computer, the boot of Nexus)``. Only for the certificate that this computer trusts."""
     await wire.send_object({"hello": PROTOCOL, **about, "boot": boot, "token": token})
     message = await _step(wire, "welcome")
+    if not valid_name(message["welcome"]):
+        raise LinkLost("Nexus sent a name that is not valid.")
     return message["welcome"], str(message.get("boot"))

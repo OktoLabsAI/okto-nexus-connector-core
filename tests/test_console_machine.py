@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import pathlib
 import re
 import uuid
 
@@ -190,8 +191,58 @@ async def test_a_message_enters_the_open_terminal(pair):
             await asyncio.sleep(0.05)
     await window.see("WOKEN Message from Bob")
     state = (await pair.nexus.overview({"ana": dict(harness="claude_code", folder=pair.folder, conversations=[])}))["ana"]
-    assert state["state"] == "working" and state["entered"][0] == 7
+    assert state["state"] == "working" and state["entered"][0] == "7"
     assert not await pair.nexus.deliver("bob", "Nobody is there")
+
+
+async def test_a_message_enters_a_terminal_once_when_its_answer_was_lost(pair):
+    ana = launch(pair)
+    await pair.nexus.open(ana, columns=80, rows=24)
+    window = Window(pair.nexus.attach("ana"))
+    async with asyncio.timeout(10):
+        while not await pair.nexus.deliver("ana", "Pay the invoice", "7-msg_a"):
+            await asyncio.sleep(0.05)
+    await window.see("Pay the invoice")
+    await pair.cut()
+    await pair.join()  # Nexus did not hear the answer, or it is a new process.
+    assert await asyncio.gather(*(pair.nexus.deliver("ana", "Pay the invoice", "7-msg_a") for _ in range(3))) == [True] * 3
+    async with asyncio.timeout(10):
+        while not await pair.nexus.deliver("ana", "And the next one", "7-msg_b"):
+            await asyncio.sleep(0.05)
+    await window.see("And the next one")
+    assert window.output.count(b"Pay the invoice") == 1
+
+
+async def test_a_window_that_does_not_read_holds_no_memory(pair, monkeypatch):
+    monkeypatch.setattr(remote_module, "VIEWER_BYTES", 5000)
+    ana = launch(pair)
+    await pair.nexus.open(ana, columns=80, rows=24)
+    slow, window = pair.nexus.attach("ana"), Window(pair.nexus.attach("ana"))
+    await window.see("READY")
+    window.viewer.write(b"count 1000\n")
+    await window.see("n00999")
+    kinds = []
+    while not slow._queue.empty():
+        item = await slow.read()
+        kinds.append(item if isinstance(item, bytes) else item["type"])
+    assert kinds[0] == "start" and kinds[-1] == "lagged" and sum(len(item) for item in kinds if isinstance(item, bytes)) <= 5000
+    assert list(pair.nexus._viewers.values()) == [window.viewer]
+
+
+async def test_a_computer_tells_only_about_the_agents_that_nexus_asked_for(pair):
+    idle = {"state": "idle", "since": None, "typed": None, "entered": None, "open": None, "kept": []}
+
+    async def tells(op, given):
+        return answer
+
+    pair.machine.peer._serve = tells
+    answer = {"ana": dict(idle), "somebody": dict(idle)}
+    assert set(await pair.nexus.overview({"ana": {}})) == {"ana"}
+    for answer in (1, {"ana": 1}, {"ana": {}}, *({"ana": idle | {"since": value}} for value in ("x", -9e9, 1e300, float("nan"))),
+                   *({"ana": idle | change} for change in ({"typed": "x"}, {"state": {}}, {"state": "new"}, {"open": 1}, {"kept": [1]}))):
+        with pytest.raises(ConsoleError) as error:
+            await pair.nexus.overview({"ana": {}})
+        assert error.value.code == UNREACHABLE
 
 
 async def runs(pair):
@@ -252,6 +303,28 @@ async def test_the_person_can_stop_an_answer(pair):
             await asyncio.sleep(0.01)
     await pair.nexus.turn_stop("m1-1")
     assert "stopped" in (await running)["error"][1]
+
+
+async def test_stop_reaches_a_computer_that_was_away(pair):
+    answer = asyncio.create_task(pair.nexus.turn("t-1", launch(pair, session=None, turn=True), "endless"))
+    async with asyncio.timeout(10):
+        while "endless" not in await runs(pair):
+            await asyncio.sleep(0.05)
+    await pair.cut()
+    stop = asyncio.create_task(pair.nexus.turn_stop("t-1"))
+    await asyncio.sleep(0.05)
+    assert [question.patience for question in pair.nexus.peer._questions.values()] == [None, None] and pair.machine.busy()
+    await pair.join()
+    await asyncio.wait_for(stop, 5)
+    assert not pair.machine.busy() and "stopped" in (await answer)["error"][1]
+
+
+async def test_two_agents_receive_the_same_file_at_the_same_time(pair, monkeypatch):
+    monkeypatch.setattr(remote_module, "FILE_PART", 1000)
+    source = pair.home / "report.bin"
+    source.write_bytes(os.urandom(20_500))
+    paths = await asyncio.gather(*(pair.nexus.send_file("w1", "a1", "report.bin", str(source)) for _ in range(4)))
+    assert len(set(paths)) == 1 and pathlib.Path(paths[0]).read_bytes() == source.read_bytes()
 
 
 async def test_files_arrive_whole_and_only_once(pair, monkeypatch):

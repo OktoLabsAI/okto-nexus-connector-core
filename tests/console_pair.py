@@ -64,8 +64,9 @@ class _End:
         if not self.cable.silent:
             self.other.inbox.put_nowait(text)
 
-    async def receive(self):
-        text = await self.inbox.get()
+    async def receive(self, silence=None):
+        async with asyncio.timeout(silence):
+            text = await self.inbox.get()
         if text is None:
             self.inbox.put_nowait(None)
             raise LinkLost

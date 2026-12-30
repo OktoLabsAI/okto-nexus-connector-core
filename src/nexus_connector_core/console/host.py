@@ -67,6 +67,9 @@ class ConsoleHost:
         self._changed: Callable[[], None] = lambda: None
         # The last message that entered each open terminal, and when.
         self._entered: dict[str, tuple[Any, float]] = {}
+        # The messages that each open terminal has. After a lost answer, Nexus sends the same one again.
+        self._marks: dict[str, set[Any]] = {}
+        self._delivering: dict[str, asyncio.Lock] = {}
         # Open terminals that can receive a message. Other threads read it.
         self._live: frozenset[str] = frozenset()
 
@@ -233,6 +236,7 @@ class ConsoleHost:
         def ended():
             self._live -= {agent_id}
             self._entered.pop(agent_id, None)
+            self._marks.pop(agent_id, None)
             self.reports.end(agent_id)
             self.inboxes.release(agent_id)
             self._tools.revoke(key)
@@ -266,12 +270,17 @@ class ConsoleHost:
 
     async def deliver(self, agent_id: str, text: str, mark: Any = None) -> bool:
         """``False`` when the harness cannot receive now, for example while it starts.
-        ``mark`` tells later which message entered last."""
-        since = time.time()
-        sent = agent_id in self._live and await asyncio.to_thread(self.inboxes.send, agent_id, text)
-        if sent and agent_id in self._live:
-            self._entered[agent_id] = (mark, since)
-        return bool(sent)
+        ``mark`` tells later which message entered last. A terminal takes the same mark once."""
+        async with self._delivering.setdefault(agent_id, asyncio.Lock()):
+            if mark is not None and mark in self._marks.get(agent_id, ()):
+                return True
+            since = time.time()
+            sent = agent_id in self._live and await asyncio.to_thread(self.inboxes.send, agent_id, text)
+            if sent and agent_id in self._live:
+                self._entered[agent_id] = (mark, since)
+                if mark is not None:
+                    self._marks.setdefault(agent_id, set()).add(mark)
+            return bool(sent)
 
     # -- one request without a terminal -----------------------------------
 
