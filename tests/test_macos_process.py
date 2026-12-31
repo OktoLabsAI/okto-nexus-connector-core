@@ -386,6 +386,67 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(all(value != 'ok' for value in status.values()))
 
 
+class ChangingProgramTests(unittest.TestCase):
+    """While a live process replaces its program, macOS answers for a moment
+    that the PID does not exist. ``#!/usr/bin/env node`` does it at the start."""
+
+    def answers(self, read, *values):
+        from nexus_connector_core.native.process import macos_abi
+        values = iter(values)
+
+        def answer(pid):
+            value = next(values)
+            if value is None:
+                raise ProcessLookupError(3, 'No such process')
+            return value
+
+        with patch.object(macos_abi, '_' + read, answer):
+            return getattr(macos_abi, read)(4242)
+
+    def test_a_process_that_changes_its_program_is_not_gone(self):
+        self.assertEqual(self.answers('identity', None, None, {'birth': (1, 2)}), {'birth': (1, 2)})
+        self.assertEqual(self.answers('coalition_pair', None, (3, 4)), (3, 4))
+
+    def test_a_process_that_ended_is_gone(self):
+        with self.assertRaises(ProcessLookupError):
+            self.answers('identity', *[None] * 20)
+
+    def test_the_guardian_asks_again_about_its_own_child(self):
+        """However long the change of the program takes: a child keeps its PID until we collect it."""
+        from nexus_connector_core.native.process.macos_process_guardian import child_facts
+
+        class SlowAbi(FakeAbi):
+            left = 40
+
+            def child_identity(self, pid):
+                return self.identity(pid)
+
+            def coalition_pair(self, pid):
+                self.left -= 1
+                if self.left > 0:
+                    raise ProcessLookupError(3, 'No such process')
+                return super().coalition_pair(pid)
+
+        abi = SlowAbi({10: dict(birth=(1, 2), status=FakeAbi.SRUN)})
+        self.assertEqual(child_facts(abi, 10), ((1, 2), (1, 2)))
+        self.assertEqual(abi.left, 0)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS kernel answers')
+    def test_a_child_that_already_ended_keeps_its_identity(self):
+        from nexus_connector_core.native.process import macos_abi
+        from nexus_connector_core.native.process.macos_process_guardian import child_facts
+        child = subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE)
+        birth, pair = child_facts(macos_abi, child.pid)
+        self.assertEqual(pair, macos_abi.coalition_pair(os.getpid()))
+        child.stdin.close()
+        while macos_abi.child_identity(child.pid)['status'] != macos_abi.SZOMB:
+            time.sleep(.01)
+        with self.assertRaises(ProcessLookupError):
+            macos_abi.identity(child.pid)
+        self.assertEqual(child_facts(macos_abi, child.pid), (birth, None))
+        self.assertEqual(child.wait(), 0)
+
+
 @unittest.skipUnless(sys.platform == 'darwin' and
                      containment_preflight().get('session_domain') == 'ok',
                      'native macOS GUI session required')
@@ -409,6 +470,55 @@ class NativeSmokeTests(unittest.TestCase):
         finally:
             process.kill()
             process.wait(timeout=15)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
+
+    def test_a_program_that_ends_at_once_gives_its_output(self):
+        """``claude --version`` can end before anyone reads its identity."""
+        from nexus_connector_core.native.process import macos_process, spawn_owned_process
+        read = macos_process.identity
+
+        def late(pid):
+            if pid != os.getpid():
+                time.sleep(.4)  # The program ended, and the guardian collected it.
+            return read(pid)
+
+        for argv, code, output, errors in (
+                (('/bin/echo', 'hello'), 0, 'hello\n', ''),
+                (('/bin/sh', '-c', 'echo bad >&2; exit 3'), 3, '', 'bad\n')):
+            with patch.object(macos_process, 'identity', late):
+                process = spawn_owned_process(
+                    argv, cwd='/tmp', env=dict(os.environ), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual((process.stdout.read(), process.stderr.read()), (output, errors))
+                self.assertEqual(process.wait(timeout=15), code)
+                self.assertTrue(process.tree_stopped)
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+
+    def test_a_server_with_many_open_files_keeps_its_guardian(self):
+        import resource
+        from nexus_connector_core.native.process import spawn_owned_process
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, limits[1]))
+        for _ in range(1100):  # More than ``select`` accepts.
+            self.addCleanup(os.close, os.open(os.devnull, os.O_RDONLY))
+        process = spawn_owned_process(
+            (sys.executable, '-I', '-c', 'import time; time.sleep(60)'),
+            cwd='/tmp', env=dict(os.environ), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertGreater(process._control.fileno(), 1024)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.3)
+            process.kill()
+            process.wait(timeout=15)
+            self.assertTrue(process.tree_stopped)
+        finally:
+            process.kill()
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
 

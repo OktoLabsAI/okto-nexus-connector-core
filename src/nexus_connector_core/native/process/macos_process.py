@@ -30,6 +30,7 @@ import contextlib
 import errno
 import io
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -268,11 +269,17 @@ class OwnedDarwinPopen:
                     or native_pid <= 1):
                 raise OSError(errno.EIO,
                               'invalid descriptor handoff identity or count')
-            observed = identity(native_pid)
-            if tuple(observed['birth']) != tuple(frame.get('birth', ())):
-                raise OSError(errno.EIO,
-                              'native handoff failed birth verification')
-            pair = coalition_pair(native_pid)
+            try:
+                observed = identity(native_pid)
+                if tuple(observed['birth']) != tuple(frame.get('birth', ())):
+                    raise OSError(errno.EIO,
+                                  'native handoff failed birth verification')
+                pair = coalition_pair(native_pid)
+            except ProcessLookupError:
+                # It already ended, as ``--version`` does. Its output is in
+                # the pipes, and the guardian reports its exit code. The
+                # tree key is the coalition of the guardian.
+                pair = tuple(frame['coalition'])
             if pair == caller_pair:
                 raise OSError(errno.EIO,
                               'native process shares the observer coalition')
@@ -364,7 +371,7 @@ class OwnedDarwinPopen:
         if self._control is None or self.returncode is not None:
             return
         try:
-            readable, _, _ = select_select([self._control], [], [], timeout)
+            readable = wait_readable(self._control, timeout)
         except (OSError, ValueError):
             self._finish(None)
             return
@@ -514,7 +521,13 @@ class OwnedDarwinPopen:
         return pids[:limit], len(pids) > limit or result.incomplete
 
 
-def select_select(read, write, exceptional, timeout):
-    """Indirection so portable tests can stub the blocking wait."""
+def wait_readable(connection, timeout) -> bool:
+    """Wait for a frame or for the end of the channel.
+
+    A busy Server can have more open files than ``select`` accepts. It would
+    refuse the descriptor, and a healthy guardian would count as lost.
+    """
     import select
-    return select.select(read, write, exceptional, timeout)
+    waiter = select.poll()
+    waiter.register(connection, select.POLLIN)
+    return bool(waiter.poll(None if timeout is None else math.ceil(timeout * 1000)))
