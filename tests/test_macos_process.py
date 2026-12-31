@@ -412,6 +412,30 @@ class NativeSmokeTests(unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
 
+    def test_a_server_with_many_open_files_keeps_its_guardian(self):
+        import resource
+        from nexus_connector_core.native.process import spawn_owned_process
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, limits[1]))
+        for _ in range(1100):  # More than ``select`` accepts.
+            self.addCleanup(os.close, os.open(os.devnull, os.O_RDONLY))
+        process = spawn_owned_process(
+            (sys.executable, '-I', '-c', 'import time; time.sleep(60)'),
+            cwd='/tmp', env=dict(os.environ), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertGreater(process._control.fileno(), 1024)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.3)
+            process.kill()
+            process.wait(timeout=15)
+            self.assertTrue(process.tree_stopped)
+        finally:
+            process.kill()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
+
     def test_owned_census_contains_setsid_orphan(self):
         from nexus_connector_core.native.process import (
             owned_tree_census, spawn_owned_process)

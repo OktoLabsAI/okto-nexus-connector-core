@@ -30,6 +30,7 @@ import contextlib
 import errno
 import io
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -364,7 +365,7 @@ class OwnedDarwinPopen:
         if self._control is None or self.returncode is not None:
             return
         try:
-            readable, _, _ = select_select([self._control], [], [], timeout)
+            readable = wait_readable(self._control, timeout)
         except (OSError, ValueError):
             self._finish(None)
             return
@@ -514,7 +515,13 @@ class OwnedDarwinPopen:
         return pids[:limit], len(pids) > limit or result.incomplete
 
 
-def select_select(read, write, exceptional, timeout):
-    """Indirection so portable tests can stub the blocking wait."""
+def wait_readable(connection, timeout) -> bool:
+    """Wait for a frame or for the end of the channel.
+
+    A busy Server can have more open files than ``select`` accepts. It would
+    refuse the descriptor, and a healthy guardian would count as lost.
+    """
     import select
-    return select.select(read, write, exceptional, timeout)
+    waiter = select.poll()
+    waiter.register(connection, select.POLLIN)
+    return bool(waiter.poll(None if timeout is None else math.ceil(timeout * 1000)))
