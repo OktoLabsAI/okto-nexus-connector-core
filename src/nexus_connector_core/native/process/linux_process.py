@@ -164,6 +164,10 @@ class OwnedLinuxPopen(subprocess.Popen):
                         self.tree_stopped = os.read(self._proof_fd, 1) == b"D"
                     except BlockingIOError:
                         pass
+                    # Close it before the lock is free. Another thread that also saw the exit
+                    # would read the end of the pipe, and lose the proof for ever.
+                    os.close(self._proof_fd)
+                    self._proof_fd = None
             self._close_ownership_fds()
             if self.tree_stopped:
                 self._release_slot()
