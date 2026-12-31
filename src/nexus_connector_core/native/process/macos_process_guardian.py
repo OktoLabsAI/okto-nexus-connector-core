@@ -101,6 +101,24 @@ def _safe_identity(abi, pid):
         return None
 
 
+def child_facts(abi, pid):
+    """``(birth, coalition)`` of the child that this guardian just started.
+
+    Only its parent can free the PID of a child, and we did not collect it
+    yet. So "no such process" never means that it is gone. Either it changes
+    its program at this moment, and we ask again (the startup alarm limits
+    it), or it already ended, as ``--version`` does. An ended process has no
+    coalition to read: then the coalition is ``None``.
+    """
+    while True:
+        try:
+            info = abi.child_identity(pid)
+            ended = info['status'] == abi.SZOMB
+            return tuple(info['birth']), None if ended else abi.coalition_pair(pid)
+        except ProcessLookupError:
+            time.sleep(0.001)
+
+
 def census(abi, own_pair, exclude, seen=None, confirmed=None):
     """Coalition census; ``None`` marks an unreadable (never empty) pass."""
     try:
@@ -363,13 +381,14 @@ def run(config_path: str) -> int:
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
-        native_birth = tuple(abi.identity(native.pid)['birth'])
-        if abi.coalition_pair(native.pid) != own_pair:
+        native_birth, native_pair = child_facts(abi, native.pid)
+        if native_pair not in (own_pair, None):
             raise RuntimeError('native process did not inherit the job coalition')
         watchers.register(native.pid)
         send_frame(connection, dict(
             kind='handoff', token=token, pid=native.pid,
-            birth=list(native_birth), guardian_pid=os.getpid()),
+            birth=list(native_birth), guardian_pid=os.getpid(),
+            coalition=list(own_pair)),
             descriptors=[native.stdin.fileno(), native.stdout.fileno(),
                          native.stderr.fileno()])
         # Only the native tree owns the protocol pipes from here.

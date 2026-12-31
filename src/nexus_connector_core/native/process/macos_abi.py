@@ -111,9 +111,20 @@ def identity(pid: int) -> dict:
     return _settled(_identity, pid)
 
 
-def _identity(pid: int) -> dict:
+def child_identity(pid: int) -> dict:
+    """``identity`` of our own child, also when it already ended.
+
+    A program such as ``claude --version`` can end before its parent asks.
+    Until the parent collects it, the PID stays its own, and this call
+    answers with the status ``SZOMB``. ``identity`` calls it gone.
+    """
+    return _identity(pid, ended=True)
+
+
+def _identity(pid: int, ended: bool = False) -> dict:
     info = BsdInfo()
-    count = libproc().proc_pidinfo(pid, PROC_PIDTBSDINFO, 0,
+    # The argument 1 asks the kernel to look at uncollected processes too.
+    count = libproc().proc_pidinfo(pid, PROC_PIDTBSDINFO, int(ended),
                                    ctypes.byref(info), ctypes.sizeof(info))
     if count == 0:
         code = ctypes.get_errno() or errno.ESRCH

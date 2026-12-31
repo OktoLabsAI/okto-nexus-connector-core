@@ -269,11 +269,17 @@ class OwnedDarwinPopen:
                     or native_pid <= 1):
                 raise OSError(errno.EIO,
                               'invalid descriptor handoff identity or count')
-            observed = identity(native_pid)
-            if tuple(observed['birth']) != tuple(frame.get('birth', ())):
-                raise OSError(errno.EIO,
-                              'native handoff failed birth verification')
-            pair = coalition_pair(native_pid)
+            try:
+                observed = identity(native_pid)
+                if tuple(observed['birth']) != tuple(frame.get('birth', ())):
+                    raise OSError(errno.EIO,
+                                  'native handoff failed birth verification')
+                pair = coalition_pair(native_pid)
+            except ProcessLookupError:
+                # It already ended, as ``--version`` does. Its output is in
+                # the pipes, and the guardian reports its exit code. The
+                # tree key is the coalition of the guardian.
+                pair = tuple(frame['coalition'])
             if pair == caller_pair:
                 raise OSError(errno.EIO,
                               'native process shares the observer coalition')
