@@ -1,6 +1,8 @@
 # Version and platform compatibility
 
-Current package version `0.0.19` can start a harness that has the Nexus tools and nothing else (`Launch.only_nexus`).
+Current package version `0.0.20` keeps the sessions of a host with many open files: on macOS it lost the guardian of
+a new session above 1024 of them, and `allow_many_open_files` raises the limit that a terminal gives.
+Version `0.0.19` can start a harness that has the Nexus tools and nothing else (`Launch.only_nexus`).
 This session runs only on the computer of Nexus, so an earlier Connector still understands every request.
 Version `0.0.18` added `nexus_connector_core.console`: the terminals, answers and sessions of a
 persistent agent, and the connection that lends them to a Nexus on another computer. It needs a POSIX system. The
