@@ -386,6 +386,32 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(all(value != 'ok' for value in status.values()))
 
 
+class ChangingProgramTests(unittest.TestCase):
+    """While a live process replaces its program, macOS answers for a moment
+    that the PID does not exist. ``#!/usr/bin/env node`` does it at the start."""
+
+    def answers(self, read, *values):
+        from nexus_connector_core.native.process import macos_abi
+        values = iter(values)
+
+        def answer(pid):
+            value = next(values)
+            if value is None:
+                raise ProcessLookupError(3, 'No such process')
+            return value
+
+        with patch.object(macos_abi, '_' + read, answer):
+            return getattr(macos_abi, read)(4242)
+
+    def test_a_process_that_changes_its_program_is_not_gone(self):
+        self.assertEqual(self.answers('identity', None, None, {'birth': (1, 2)}), {'birth': (1, 2)})
+        self.assertEqual(self.answers('coalition_pair', None, (3, 4)), (3, 4))
+
+    def test_a_process_that_ended_is_gone(self):
+        with self.assertRaises(ProcessLookupError):
+            self.answers('identity', *[None] * 20)
+
+
 @unittest.skipUnless(sys.platform == 'darwin' and
                      containment_preflight().get('session_domain') == 'ok',
                      'native macOS GUI session required')

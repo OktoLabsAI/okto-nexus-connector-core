@@ -27,6 +27,7 @@ import ctypes
 import errno
 import hashlib
 import os
+import time
 from dataclasses import dataclass, field
 
 __all__ = [
@@ -40,6 +41,9 @@ SIDL, SRUN, SSLEEP, SSTOP, SZOMB = 1, 2, 3, 4, 5
 
 PROC_PIDTBSDINFO = 3
 PROC_PIDCOALITIONINFO = 20
+
+#: Seconds between the questions about a PID that seems gone. See ``_settled``.
+EXEC_PAUSES = (0, .001, .002, .004, .008)
 
 
 class BsdInfo(ctypes.Structure):
@@ -80,6 +84,21 @@ def libproc() -> ctypes.CDLL:
     return _LIBPROC
 
 
+def _settled(read, pid: int):
+    """Ask again before a process counts as gone.
+
+    While a live process replaces its program (``exec``), the kernel answers
+    for some microseconds as if the PID did not exist. A harness that starts
+    with ``#!/usr/bin/env node`` does that right after its launch.
+    """
+    for pause in EXEC_PAUSES:
+        try:
+            return read(pid)
+        except ProcessLookupError:
+            time.sleep(pause)
+    return read(pid)
+
+
 def identity(pid: int) -> dict:
     """Read one PID's birth/state; raise ``ProcessLookupError`` when gone.
 
@@ -89,6 +108,10 @@ def identity(pid: int) -> dict:
     PID, or carries an impossible birth timestamp is an error — never
     identity evidence.
     """
+    return _settled(_identity, pid)
+
+
+def _identity(pid: int) -> dict:
     info = BsdInfo()
     count = libproc().proc_pidinfo(pid, PROC_PIDTBSDINFO, 0,
                                    ctypes.byref(info), ctypes.sizeof(info))
@@ -111,6 +134,10 @@ def coalition_pair(pid: int) -> tuple[int, int]:
     The response must be exactly the documented 40-byte structure with both
     ids nonzero; anything else refuses membership rather than guessing.
     """
+    return _settled(_coalition_pair, pid)
+
+
+def _coalition_pair(pid: int) -> tuple[int, int]:
     info = CoalitionInfo()
     count = libproc().proc_pidinfo(pid, PROC_PIDCOALITIONINFO, 0,
                                    ctypes.byref(info), ctypes.sizeof(info))
