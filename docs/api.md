@@ -1,4 +1,4 @@
-# Core API (`0.0.19`)
+# Core API (`0.0.20`)
 
 ## External participant configuration
 
@@ -8,6 +8,12 @@ The separate `nexus_connector_core.participant_config` module exposes
 `plan_participant_config` and `plan_participant_removal`.
 See [participant configuration](participant-config.md) for the pure contract,
 ownership rules and the host's credential/persistence responsibilities.
+
+## Open files
+
+`nexus_connector_core.open_files.allow_many_open_files` raises the limit of open
+files of a host that runs many sessions, up to 8192. A macOS terminal gives a
+program only 256. Call it once, before the host serves.
 
 ## Runtime automation
 

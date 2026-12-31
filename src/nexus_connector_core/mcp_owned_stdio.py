@@ -24,7 +24,8 @@ async def owned_stdio(entry, *, cwd, env, owned):
     executable = shutil.which(entry['command'], path=env.get('PATH'))
     if not executable:
         raise CoreError('BINARY_NOT_FOUND', 'mcp_preset')
-    argv = [str(Path(executable).resolve()), *entry['args']]
+    # The Python of a virtual environment is a link. Its target does not have the packages of the environment.
+    argv = [str(Path(executable).absolute()), *entry['args']]
     if Path(executable).suffix.lower() == '.cmd':
         from .discovery import resolve_windows_npm_shim
         script = resolve_windows_npm_shim(executable)
