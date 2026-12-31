@@ -1,20 +1,28 @@
-# okto-nexus-connector-core
+# Okto Nexus Connector Core
 
-Independent, embeddable Python library that owns the **native agent-harness
-runtime** shared by the Okto Nexus products: discovering, preparing,
-launching, controlling, observing and shutting down managed harness
-processes, plus the technical journal and contracts behind those
-operations. The same wheel is consumed embedded by Nexus Server (local
-runtimes) and by the Nexus Connector daemon (remote runtimes); the Core
-imports neither application.
+**The library that runs the harnesses for [Okto Nexus](https://github.com/OktoLabsAI/okto-nexus) and the
+[Okto Nexus Connector](https://github.com/OktoLabsAI/okto-nexus-connector).**
 
-- Distribution `okto-nexus-connector-core`, import `nexus_connector_core`,
-  Python ≥ 3.11, src-layout, `py.typed`, pure-Python runtime dependencies
-  (`rfc8785`, `jsonschema`).
-- Current version: `0.0.20`.
-- First release version: `0.0.1`. Importing the
-  package opens no socket, spawns no thread/process, starts no event loop
-  and reads no credentials.
+You do not need to install it: both programs bring the exact version that they need. To use Okto Nexus,
+start with its [documentation](https://oktolabs.ai/platform/nexus/docs/). This page is for people who
+change the Core or embed it.
+
+The Core finds, starts, controls, observes and stops the programs of AI agents: Claude Code, Codex,
+Antigravity and Pi. Nexus uses it for the harnesses of its own computer, and the Connector for those of
+another one. The Core imports neither of them.
+
+- Distribution `okto-nexus-connector-core`, import `nexus_connector_core`, Python 3.11 or newer, typed.
+- Current version: `0.0.20`. The [compatibility page](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/compatibility.md) says what each version added.
+- An import opens no socket, starts no thread, process or event loop, and reads no credentials.
+
+It has two parts:
+
+| Part | Used for |
+|---|---|
+| `nexus_connector_core.console` | **Persistent agents**: the terminals, answers, models and sessions of the installed harnesses, and the encrypted link that lends them to a Nexus on another computer. macOS and Linux |
+| The runtime (`LocalRuntimeCore`) | **Managed connections**: sessions with an agent key, a time limit, approvals and a durable journal. Windows, macOS and Linux |
+
+The rest of this page describes the runtime.
 
 ## What the Core is
 
@@ -57,14 +65,14 @@ making Core depend on either application's database or transport.
 | Events | Bounded ingest/replay/ACK, per-session fairness and byte/item caps, slow-subscriber isolation, explicit gaps, redaction boundary |
 | Contracts | Core-owned NXL r3 bundle: 20 frame families, intents/events/errors/inventory/capabilities/HTTP shapes, fixtures and JCS hash vectors, offline verifier |
 | Harness integration | Declarative direct-HTTP MCP client configuration (data only), typed non-MCP native-action bridge, packaged Pi extension |
-| External participants | Separate [participant config contract](docs/participant-config.md), reference-only JSON/TOML/manual formats and existing selected-entry CAS planning |
+| External participants | Separate [participant config contract](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/participant-config.md), reference-only JSON/TOML/manual formats and existing selected-entry CAS planning |
 
 ## What the Core is not
 
-- **No MCP implementation.** No MCP server, proxy, relay, stdio facade or
-  SDK helper exists here. MCP-capable harnesses connect directly to the
-  Nexus Server HTTP endpoint; the Core only *configures* those native
-  clients. Stdio of the native adapter protocols is not MCP.
+- **No MCP server.** Harnesses with an MCP HTTP client connect directly to the
+  Nexus Server endpoint, and the Core only *configures* them. For the others it
+  has small client bridges: the Pi extension, and the program that gives the
+  Nexus tools to a harness that starts each MCP server as a command.
 - **No Nexus application.** No canonical identity, inbox, handoffs,
   grants, HTTP/WSS routes, dashboard or user store. The trusted host
   supplies authority (`ExecutionContext`) and canonical backends.
@@ -77,6 +85,7 @@ src/nexus_connector_core/
   contracts/nxl/v1/     # generated schema bundle, manifest, fixtures, vectors
   native/adapters/      # codex.py, pi.py, claude_code_stream.py
   native/process/       # owned process backends, birth records, census
+  console/              # persistent agents: terminals, turns, sessions, link
   journal.py kernel.py  # SQLite technical journal + effect-admission kernel
   runtime.py            # LocalRuntimeCore: the async public facade
   discovery.py profiles.py environment.py harness_config.py
@@ -91,7 +100,7 @@ tools/                  # build/verify/probe and campaign scripts
 ## Managed adapters and production qualification
 
 To implement another harness, follow
-[Adding a native harness runtime](docs/adding-a-runtime.md). It covers the
+[Adding a native harness runtime](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/adding-a-runtime.md). It covers the
 registry, discovery, native transport, configuration/JSON import, Nexus tools,
 human input, qualification tests, and rollout to Server and Connector.
 
@@ -202,7 +211,7 @@ is `tools/probe_managed_factory.py`.
 configuration** for harnesses (URL + environment-bound `mcp-cap:` secret
 refs, never literal tokens) and composes with third-party entries under
 host-supplied ownership proof. Harnesses without an MCP HTTP client get an
-explicit unsupported-transport diagnostic — there is no stdio fallback.
+explicit unsupported-transport diagnostic in a managed connection.
 For harnesses without MCP, the typed **non-MCP native-action bridge**
 (context/handoff actions against an injected canonical backend) and the
 packaged **Pi extension** (offline, pinned build, three explicit tools,
@@ -234,25 +243,24 @@ python tools/validate_release.py --version 0.1.0.dev0 --allow-development
 ```
 
 The local verification matrix is Windows and WSL2 (Ubuntu) × Python
-3.11–3.13, including offline installs of both artifacts. Hosted CI and the
-protected release workflow are staged in `.github/workflows/` but remain
-unexecuted (GitHub Actions billing); publication requires the joint
-review described in `docs/security.md`.
+3.11–3.13, including offline installs of both artifacts. The hosted CI also
+runs on macOS. Publication requires the joint review described in
+`docs/security.md`.
 
-Guides: [API](docs/api.md) · [adapters & provenance](docs/adapters.md) ·
-[compatibility matrix](docs/compatibility.md) ·
-[lifecycle & errors](docs/lifecycle.md) · [security limits](docs/security.md).
+Guides: [API](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/api.md) · [adapters & provenance](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/adapters.md) ·
+[compatibility matrix](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/compatibility.md) ·
+[lifecycle & errors](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/lifecycle.md) · [security limits](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/security.md).
 Implementation gates, the acceptance matrix and the evidence log live in
-[plans/implementation/](plans/implementation/status.md).
+[plans/implementation/](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/plans/implementation/status.md).
 
 ## License
 
 Elastic License 2.0 with the Okto Labs SaaS/Branding Addendum —
-Copyright 2026 Okto Labs. The full [LICENSE](LICENSE) is identical to
+Copyright 2026 Okto Labs. The full [LICENSE](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/LICENSE) is identical to
 the Okto Nexus license and is authoritative. Commercial clarification:
-dev@oktolabs.ai. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch and review rules.
+dev@oktolabs.ai. See [CONTRIBUTING.md](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/CONTRIBUTING.md) for branch and review rules.
 
 ## Global harness MCPs
 
-See [MCP inheritance](docs/mcp-inheritance.md) for host-local MCP configuration,
+See [MCP inheritance](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/mcp-inheritance.md) for host-local MCP configuration,
 agent/global policy inheritance and version requirements.
