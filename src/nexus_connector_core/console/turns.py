@@ -70,4 +70,5 @@ async def stop_group(process) -> None:
         if process.returncode is not None:
             return
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), _STOP_SECONDS)
+            async with asyncio.timeout(_STOP_SECONDS):
+                await process.wait()

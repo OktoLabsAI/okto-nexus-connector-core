@@ -26,9 +26,9 @@ class ControlledProcessLaunch:
     identity: ProcessLaunchIdentity
     controller: 'ProcessLaunchController'
 
-    async def produce(self, *, validate_authority, start):
+    async def produce(self, *, validate_authority, start, start_failed=None):
         return await self.controller.produce(self.identity,
-            validate_authority=validate_authority, start=start)
+            validate_authority=validate_authority, start=start, start_failed=start_failed)
 
 
 class ProcessLaunchController:
@@ -61,7 +61,8 @@ class ProcessLaunchController:
 
     async def produce(self, identity: ProcessLaunchIdentity, *,
                       validate_authority: Callable[[], None],
-                      start: Callable[[], Any]) -> Any:
+                      start: Callable[[], Any],
+                      start_failed: Callable[[ProcessLaunchIdentity], None] | None = None) -> Any:
         read, transition = self._worker_access(asyncio.get_running_loop(), identity)
 
         def work():
@@ -69,10 +70,16 @@ class ProcessLaunchController:
                 # Read after acquiring the OS gate, even after abandonment.
                 record = read()
                 validate_authority()
-                transition(record, 'claim')
-                # The storage await may have outlived the live lease.
-                validate_authority()
-                return start()
+                transition(record, 'claim')  # Refused when an earlier start may still run.
+                try:
+                    # The storage await may have outlived the live lease.
+                    validate_authority()
+                    return start()
+                except BaseException:
+                    # Only here is it certain that nothing starts any more.
+                    if start_failed is not None:
+                        start_failed(identity)
+                    raise
 
         return await asyncio.to_thread(work)
 

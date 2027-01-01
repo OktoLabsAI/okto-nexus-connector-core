@@ -84,10 +84,12 @@ def new_job_label() -> str:
 def job_plist(label: str, python: str, guardian: str, config,
               stdout, stderr) -> dict:
     """One-shot guardian job description; no environment is embedded."""
+    # A 'Background' job, and also the harness in it, has the lowest priority.
+    # On a busy Mac its start and its stop then take many seconds.
     return dict(Label=label,
                 ProgramArguments=[python, '-I', guardian,
                                   '--guardian', str(config)],
-                RunAtLoad=True, KeepAlive=False, ProcessType='Background',
+                RunAtLoad=True, KeepAlive=False, ProcessType='Interactive',
                 StandardOutPath=str(stdout), StandardErrorPath=str(stderr))
 
 
@@ -188,6 +190,7 @@ class OwnedDarwinPopen:
         self._control = None
         self._listener = None
         self._root = None
+        self._config = self._receipt = None
         self._service = None
         self._coalition_pair = None
         self._guardian_pid = None
@@ -220,6 +223,7 @@ class OwnedDarwinPopen:
         from .macos_recovery import create_receipt
         receipt_identity = 'darwin-launchd:' + self._label
         create_receipt(receipt_identity)
+        self._receipt = receipt_identity
         caller_pair = coalition_pair(os.getpid())
         config = dict(socket=str(self._root / 'control.sock'),
                       token=self._token, owner_pid=os.getpid(),
@@ -239,6 +243,7 @@ class OwnedDarwinPopen:
             self._label, python, guardian, config_path,
             self._root / 'guardian.out', self._root / 'guardian.err')))
         domain = f'{QUALIFIED_DOMAIN}/{os.getuid()}'
+        self._config = config_path  # From here a guardian can take it.
         try:
             boot = launchctl('bootstrap', domain, str(plist_path))
         except subprocess.TimeoutExpired as exc:
@@ -417,7 +422,10 @@ class OwnedDarwinPopen:
                 self.returncode = (code if type(code) is int
                                    else GUARDIAN_LOST_EXITCODE)
             else:
+                from .macos_recovery import recover_receipt
                 self.returncode = GUARDIAN_LOST_EXITCODE
+                # The guardian writes its receipt before its last message.
+                self.tree_stopped = recover_receipt('darwin-launchd:' + self._label) == 'STOPPED'
             if self._control is not None:
                 with contextlib.suppress(OSError):
                     self._control.close()
@@ -451,6 +459,12 @@ class OwnedDarwinPopen:
                 with contextlib.suppress(OSError):
                     self._listener.close()
                 self._listener = None
+        if self._receipt is not None:
+            from .macos_recovery import mark_stopped
+            with contextlib.suppress(OSError):
+                if self._config is not None:
+                    os.unlink(self._config)  # Fails when a guardian took it. Then that one proves the stop.
+                mark_stopped(self._receipt)
         self._remove_job()
         if self._root is not None:
             shutil.rmtree(self._root, ignore_errors=True)
@@ -482,20 +496,22 @@ class OwnedDarwinPopen:
 
     def terminate(self):
         """Request a SIGTERM pass; escalation stays with ``kill()``."""
-        if self._control is not None and not self._finished:
+        control = self._control  # Another thread that sees the exit removes it.
+        if control is not None and not self._finished:
             _trace('terminate', native_pid=self.pid, label=self._label)
             try:
-                self._control.sendall(b'T')
+                control.sendall(b'T')
             except OSError:
                 with contextlib.suppress(OSError):
-                    self._control.shutdown(socket.SHUT_WR)
+                    control.shutdown(socket.SHUT_WR)
 
     def kill(self):
         """Escalate to the force drain by closing the request channel."""
-        if self._control is not None and not self._finished:
+        control = self._control
+        if control is not None and not self._finished:
             _trace('kill', native_pid=self.pid, label=self._label)
             with contextlib.suppress(OSError):
-                self._control.shutdown(socket.SHUT_WR)
+                control.shutdown(socket.SHUT_WR)
 
     def send_signal(self, sig):
         raise ValueError('owned trees are controlled only through '

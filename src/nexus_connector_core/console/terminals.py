@@ -222,7 +222,8 @@ class Terminal:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._process.pid, number)
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(self.ended.wait()), _STOP_SECONDS)
+                async with asyncio.timeout(_STOP_SECONDS):
+                    await self.ended.wait()
 
 
 class PosixTerminals:

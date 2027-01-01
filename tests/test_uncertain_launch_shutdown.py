@@ -9,6 +9,7 @@ import pytest
 from nexus_connector_core import LaunchIntent, OpenOperation, OperationKey, SessionKey, ShutdownPolicy
 from nexus_connector_core.native.adapter_types import ErrorCode, NativeAdapterError
 from nexus_connector_core.native.process import spawn_owned_process
+from nexus_connector_core.native.process.recovery import prove_never_started
 from test_runtime import make_runtime, context
 
 
@@ -23,8 +24,8 @@ async def stopped(runtime, key):
             await asyncio.sleep(.02)
 
 
-@pytest.mark.skipif(sys.platform != 'win32', reason='Windows planned-container recovery')
-@pytest.mark.parametrize('boundary', ['before_spawn', 'after_spawn'])
+@pytest.mark.parametrize('boundary', ['before_spawn', pytest.param('after_spawn', marks=pytest.mark.skipif(
+    sys.platform != 'win32', reason='Only a Windows job can be stopped without its owner'))])
 def test_original_owner_contains_failed_start_without_adapter_handle(tmp_path, boundary):
     async def scenario():
         runtime, journal, factory = make_runtime(tmp_path, cleanup_budget_seconds=.01)
@@ -40,7 +41,8 @@ def test_original_owner_contains_failed_start_without_adapter_handle(tmp_path, b
                         container_id=process_launch.identity.container_id))
                 raise NativeAdapterError(ErrorCode.CONFIG_ERROR, 'Startup failed',
                     {'reason': 'version_probe_timeout'})
-            return await process_launch.produce(validate_authority=lambda: None, start=start)
+            return await process_launch.produce(validate_authority=lambda: None, start=start,
+                                                start_failed=prove_never_started)
         factory.open = failed
         runtime._factory_accepts_process_launch = True
         key = SessionKey('srv', 'exe', 'session')
@@ -72,7 +74,6 @@ def test_original_owner_contains_failed_start_without_adapter_handle(tmp_path, b
     asyncio.run(scenario())
 
 
-@pytest.mark.skipif(sys.platform != 'win32', reason='Windows planned-container recovery')
 def test_real_pi_adapter_version_failure_does_not_strand_runtime(tmp_path, monkeypatch):
     from pathlib import Path
     from nexus_connector_core import InstallationCandidate
