@@ -124,6 +124,6 @@ def test_second_stop_request_does_not_hold_the_event_loop(tmp_path, second):
             assert loop.time() - started < .25
             assert not binding.force_task.done()
             await asyncio.wait_for(binding.force_started.wait(), 2)
-            assert loop.time() - started >= min(second, .8)
+            assert loop.time() - started >= min(second, .8) - .05  # The clock of Windows has steps of 16 ms.
             assert binding.native.forced
     asyncio.run(run())
