@@ -3,6 +3,7 @@
 Only direct, unreaped children are signalled. A guardian externally SIGKILLed
 cannot attest cleanup: the parent requires the final proof byte for observed stop.
 """
+import contextlib
 import ctypes
 import errno
 import os
@@ -11,6 +12,8 @@ import selectors
 import signal
 import subprocess
 import sys
+
+_RECEIPT_KEEP_SECONDS = 24 * 3600
 
 
 def _pidfd_syscall(number, *args):
@@ -63,10 +66,11 @@ def run(owner_fd, cancel_fd, proof_fd, argv, recovery_fd=None):
         if recovery_fd is not None:
             # This script is started with -I and has no package import path.
             # Keep its fixed receipt encoding identical to linux_recovery.
-            receipt = b'nexus-linux-tree-stopped-v1\n'
-            if os.write(recovery_fd, receipt) != len(receipt):
-                raise OSError('Incomplete owned-container completion receipt')
-            os.fsync(recovery_fd)
+            # The receipt serves only the next owner. This one gets the proof
+            # on the pipe, also when the disk is full.
+            with contextlib.suppress(OSError):
+                os.write(recovery_fd, b'nexus-linux-tree-stopped-v1\n')
+                os.fsync(recovery_fd)
         try:
             os.write(proof_fd, b'D')
         except BrokenPipeError:
@@ -111,7 +115,13 @@ def run(owner_fd, cancel_fd, proof_fd, argv, recovery_fd=None):
         monitor.register(leader_fd, selectors.EVENT_READ, "leader")
         done = False
         while not done:
-            for key, _ in monitor.select():
+            ready = monitor.select(_RECEIPT_KEEP_SECONDS)
+            if recovery_fd is not None:
+                # systemd removes files from /tmp that are ten days old. The
+                # next owner would then never see the proof of a long session.
+                with contextlib.suppress(OSError):
+                    os.utime(recovery_fd)
+            for key, _ in ready:
                 if key.data == "cancel":
                     request = os.read(cancel_fd, 64)
                     if request:

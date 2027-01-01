@@ -319,6 +319,11 @@ class StorageStatus:
     def total_bytes(self) -> int:
         return self.database_bytes + self.wal_bytes + self.shm_bytes
 
+    @property
+    def used_bytes(self) -> int:
+        """Without the pages of removed events. SQLite keeps them for the next ones."""
+        return max(0, self.total_bytes - self.free_pages * self.page_size)
+
 
 @dataclass(frozen=True, slots=True)
 class RuntimeSnapshot:

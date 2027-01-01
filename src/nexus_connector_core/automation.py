@@ -49,8 +49,9 @@ DEFAULT_RUNTIME_AUTOMATION = RuntimeAutomationPolicy()
 
 async def _wait(stop, delay):
     try:
-        await asyncio.wait_for(stop.wait(), delay)
-    except asyncio.TimeoutError:
+        async with asyncio.timeout(delay):
+            await stop.wait()
+    except TimeoutError:
         pass
 
 

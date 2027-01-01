@@ -114,6 +114,30 @@ def snapshot_owned_process_birth(process: subprocess.Popen) -> ProcessBirthEvide
     raise RuntimeError("owned process birth identity unqualified on this platform")
 
 
+def born_before_this_boot(evidence: ProcessBirthEvidence) -> bool:
+    """No process survives a restart of the computer. That proves the stop."""
+    if evidence.platform != sys.platform or sys.platform not in ("linux", "darwin"):
+        return False
+    kind, _, rest = evidence.birth_token.partition(":")
+    recorded, _, start = rest.rpartition(":")
+    if kind != "boot-start" or not recorded or not start:
+        return False
+    try:
+        return recorded != _boot_identity()
+    except (OSError, ValueError):
+        return False
+
+
+def _boot_identity() -> str:
+    if sys.platform == "darwin":
+        from .macos_abi import boot_session_hash
+        return boot_session_hash()
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not boot_id:
+        raise ValueError("empty boot identity")
+    return boot_id
+
+
 def observe_recorded_process_birth(evidence: ProcessBirthEvidence) -> str:
     """Read one PID's current birth; never infer ownership or authorize kill."""
     if (not isinstance(evidence, ProcessBirthEvidence) or

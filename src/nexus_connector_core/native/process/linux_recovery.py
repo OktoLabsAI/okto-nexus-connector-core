@@ -57,6 +57,15 @@ def mark_stopped(descriptor):
     os.fsync(descriptor)
 
 
+def seal_unstarted(identity):
+    """Make the receipt of a container that never had a process."""
+    _, descriptor = create_receipt(identity)
+    try:
+        mark_stopped(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def recover_receipt(identity, *, timeout_seconds=0):
     if type(identity) is not str or re.fullmatch(r'linux-guardian:[0-9a-f]{32}', identity) is None:
         return 'UNKNOWN'

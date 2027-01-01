@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "okto-nexus-connector-core"
-version = "0.0.20"
+version = "0.0.21"
 description = "The library that runs the harnesses of AI agents for Okto Nexus and the Okto Nexus Connector"
 readme = "README.md"
 requires-python = ">=3.11"

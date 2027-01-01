@@ -224,7 +224,8 @@ class IndependentInventoryObserver:
             self._revision += 1
             self._changed.set()
             try:
-                await asyncio.wait_for(wake.wait(), delay)
+                async with asyncio.timeout(delay):
+                    await wake.wait()
             except TimeoutError:
                 pass
 

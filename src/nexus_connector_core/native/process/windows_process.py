@@ -183,11 +183,10 @@ class OwnedWindowsPopen(subprocess.Popen):
         """Bounded census of the PIDs currently inside this job object."""
         if (type(limit) is not int or not 1 <= limit <= 4096):
             raise ValueError("invalid census limit")
-        with self._job_lock:
-            job = self._job
-            if not job:
-                return [], False
+        with self._job_lock:  # The job must stay open during the query.
+            return self._job_pids(limit) if self._job else ([], False)
 
+    def _job_pids(self, limit: int) -> tuple[list[int], bool]:
         class _ProcessIdList(ctypes.Structure):
             _fields_ = [("assigned", w.DWORD),
                         ("in_list", w.DWORD),
@@ -199,7 +198,7 @@ class OwnedWindowsPopen(subprocess.Popen):
                 ctypes.sizeof(_ProcessIdList) + ctypes.sizeof(w.WPARAM) * (capacity - 1))
             view = ctypes.cast(buffer, ctypes.POINTER(_ProcessIdList)).contents
             if self._kernel.QueryInformationJobObject(
-                    job, 3, buffer, ctypes.sizeof(buffer), None):
+                    self._job, 3, buffer, ctypes.sizeof(buffer), None):
                 # Success: the whole list fit; nothing was dropped.
                 count = view.in_list
                 entries = ctypes.cast(
