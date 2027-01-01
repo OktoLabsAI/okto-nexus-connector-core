@@ -19,7 +19,7 @@ class Owned(OwnedLinuxPopen):
         self._ownership_lock = RestAfterProof(self)
         self._proof_fd, proof = os.pipe()
         os.set_blocking(self._proof_fd, False)
-        subprocess.Popen.__init__(self, ["/bin/sh", "-c", f"printf D >&{proof}"], pass_fds=(proof,))
+        subprocess.Popen.__init__(self, ["/bin/sh", "-c", "printf D"], stdout=proof)
         os.close(proof)
 
 
