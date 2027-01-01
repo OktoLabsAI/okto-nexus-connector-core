@@ -7,6 +7,7 @@ SUBMISSION_STARTED record is never automatically replayed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 import time
@@ -90,6 +91,8 @@ _CRITICAL_EVENT_CATEGORIES = frozenset({
 _REPLAY_PAGE_ROWS = 128
 MAX_COMPACTION_ROWS = 4096
 _ADMISSION_COMPACTION_PASSES = 4
+# The first pass is short. The others serve a large event after many small ones.
+_WRITE_COMPACTION_ROWS = (128, *[MAX_COMPACTION_ROWS] * 4)
 MAX_CLAIM_PAGE_ROWS = 4096
 _TERMINAL_STAGES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 _STAGE_TRANSITIONS = {
@@ -963,66 +966,76 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
         status = self._storage_status(db)
         if status.page_size == 0:  # In-memory test journal has no disk file.
             return
-        ceiling = (self.limits.max_storage_bytes if critical else min(
-            self.limits.max_storage_bytes - self.limits.reserved_storage_bytes,
-            self.limits.max_storage_bytes * 4 // 5))
-        # SQLite can write several B-tree/WAL pages around a payload. This is
-        # admission headroom, not a claim of an exact filesystem quota.
-        estimate = estimate_bytes + status.page_size * 4
-        if status.total_bytes + estimate > ceiling:
-            raise CoreError("JOURNAL_FULL", stage,
-                            possible_effect=possible_effect,
-                            retry_safe=not possible_effect,
-                            operation_id=operation_id)
-        # Hard WAL bound: maintenance (a bounded truncate checkpoint) was
-        # already attempted before this transaction; if the WAL is still
-        # over its ceiling - typically a pinned reader prevents truncation -
-        # admissions stop honestly instead of growing without bound. The
-        # reserve stays available for critical writes only.
-        wal_ceiling = (self.limits.max_wal_bytes if critical else
-                       self.limits.max_wal_bytes - self.limits.reserved_wal_bytes)
-        if status.wal_bytes + estimate > wal_ceiling:
+        if not self._storage_fits(status, estimate_bytes, critical=critical):
             raise CoreError("JOURNAL_FULL", stage,
                             possible_effect=possible_effect,
                             retry_safe=not possible_effect,
                             operation_id=operation_id)
 
-    def _recover_normal_storage(self, db, estimate_bytes: int, *, stage: str,
-                                possible_effect: bool = False,
-                                operation_id: str | None = None,
-                                logical_pressure: bool = False,
-                                priority_session: tuple[str, str, str] | None = None) -> None:
-        """Try one bounded ACK-only recovery pass before a normal write."""
-        status = self._storage_status(db)
-        if not status.page_size and not logical_pressure:
-            return
-        normal_ceiling = min(
-            self.limits.max_storage_bytes - self.limits.reserved_storage_bytes,
-            self.limits.max_storage_bytes * 4 // 5,
-        )
-        wal_ceiling = self.limits.max_wal_bytes - self.limits.reserved_wal_bytes
-        if (status.page_size and not logical_pressure and
-                status.total_bytes + estimate_bytes + status.page_size * 4
-                <= normal_ceiling and
-                status.wal_bytes + estimate_bytes + status.page_size * 4
-                <= wal_ceiling):
-            return
-        try:
-            self._compact_acked_locked(db, 128, priority_session=priority_session)
-        except sqlite3.Error as exc:
-            if _sqlite_full(exc):
-                raise CoreError("JOURNAL_FULL", stage,
-                                possible_effect=possible_effect,
-                                retry_safe=not possible_effect,
-                                operation_id=operation_id) from exc
-            raise
-        # A pinned reader may leave the WAL large. The later admission gate
-        # rechecks physical bytes; maintenance never overrides that denial.
-        if status.page_size:
+    def _storage_fits(self, status: StorageStatus, estimate_bytes: int, *,
+                      critical: bool) -> bool:
+        limits = self.limits
+        ceiling = (limits.max_storage_bytes if critical else min(
+            limits.max_storage_bytes - limits.reserved_storage_bytes,
+            limits.max_storage_bytes * 4 // 5))
+        # SQLite can write several B-tree/WAL pages around a payload. This is
+        # admission headroom, not a claim of an exact filesystem quota.
+        return (status.used_bytes + estimate_bytes + status.page_size * 4 <= ceiling and
+                self._wal_fits(status, estimate_bytes, critical=critical))
+
+    def _wal_fits(self, status: StorageStatus, estimate_bytes: int, *,
+                  critical: bool) -> bool:
+        # Hard WAL bound: maintenance (a bounded truncate checkpoint) was
+        # already attempted before this transaction; if the WAL is still
+        # over its ceiling - typically a pinned reader prevents truncation -
+        # admissions stop honestly instead of growing without bound. The
+        # reserve stays available for critical writes only.
+        ceiling = self.limits.max_wal_bytes - (
+            0 if critical else self.limits.reserved_wal_bytes)
+        return status.wal_bytes + estimate_bytes + status.page_size * 4 <= ceiling
+
+    def _make_room(self, db, estimate_bytes: int, *, stage: str, critical: bool,
+                   event: RuntimeEvent | None = None,
+                   operation_id: str | None = None) -> None:
+        """Remove acknowledged events when a write would not fit without it.
+
+        The passes are bounded. The checks of the write decide after them.
+        """
+        possible_effect = event is not None
+        priority = ((event.server_id, event.executor_id, event.session_id)
+                    if event is not None else None)
+        for rows in _WRITE_COMPACTION_ROWS:
+            status = self._storage_status(db)
+            if status.page_size and not self._wal_fits(status, estimate_bytes, critical=critical):
+                # Only a checkpoint makes the WAL smaller. A removal makes it larger.
+                self._try_checkpoint(db)
+                status = self._storage_status(db)
+                if not self._wal_fits(status, estimate_bytes, critical=critical):
+                    return
+            if ((not status.page_size or
+                    self._storage_fits(status, estimate_bytes, critical=critical)) and
+                    (event is None or not self._event_quota_full(
+                        db, event, estimate_bytes, critical=critical))):
+                return
             try:
-                self._checkpoint_wal_locked(db)
-            except sqlite3.Error:
-                pass
+                removed, _ = self._compact_acked_locked(db, rows, priority_session=priority)
+            except sqlite3.Error as exc:
+                if _sqlite_full(exc):
+                    raise CoreError("JOURNAL_FULL", stage,
+                                    possible_effect=possible_effect,
+                                    retry_safe=not possible_effect,
+                                    operation_id=operation_id) from exc
+                raise
+            # A pinned reader may leave the WAL large. The later admission gate
+            # rechecks physical bytes; maintenance never overrides that denial.
+            if status.page_size:
+                self._try_checkpoint(db)
+            if not removed:
+                return
+
+    def _try_checkpoint(self, db) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self._checkpoint_wal_locked(db)
 
     def _event_admission_blocked(self, db, key: OperationKey,
                                  session_id: str) -> bool:
@@ -1148,10 +1161,11 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             # Duplicate reads must remain available even while the journal is
             # under pressure. A second read inside the write transaction still
             # fences cross-process races before any new admission.
-            if not critical and self._get(db, key) is None:
-                self._recover_event_quota(db, key, session_id)
-                self._recover_normal_storage(db, 
-                    admission_bytes, stage="admission", operation_id=key.operation_id)
+            if self._get(db, key) is None:
+                if not critical:
+                    self._recover_event_quota(db, key, session_id)
+                self._make_room(db, admission_bytes, stage="admission", critical=critical,
+                                operation_id=key.operation_id)
             db.execute("BEGIN IMMEDIATE")
             try:
                 old = self._get(db, key)
@@ -1457,7 +1471,8 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             "UPDATE session_usage SET event_bytes=event_bytes+?,event_rows=event_rows+1 WHERE server_id=? AND executor_id=? AND session_id=?",
             (size, event.server_id, event.executor_id, event.session_id))
 
-    def _normal_event_quota_full(self, db, event: RuntimeEvent, size: int) -> bool:
+    def _event_quota_full(self, db, event: RuntimeEvent, size: int, *,
+                          critical: bool) -> bool:
         """Preflight logical budgets before eligible-only maintenance."""
         total = db.execute(
             "SELECT event_bytes,event_rows FROM journal_usage WHERE singleton=1"
@@ -1469,8 +1484,8 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             "SELECT event_bytes,event_rows FROM session_usage WHERE server_id=? AND executor_id=? AND session_id=?",
             (event.server_id, event.executor_id, event.session_id)).fetchone() or (0, 0)
         return any(
-            used_bytes + size > max_bytes - reserve_bytes or
-            used_rows + 1 > max_rows - reserve_rows
+            used_bytes + size > max_bytes - (0 if critical else reserve_bytes) or
+            used_rows + 1 > max_rows - (0 if critical else reserve_rows)
             for (used_bytes, used_rows), max_bytes, max_rows, reserve_bytes, reserve_rows in (
                 (total, self.limits.total_event_bytes,
                  self.limits.total_event_rows, self.limits.reserved_event_bytes,
@@ -1527,20 +1542,14 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
         body = self._event_body(event)
         critical = event.category in _CRITICAL_EVENT_CATEGORIES
         def _worker_impl(db):
-            if (event.category not in _CRITICAL_EVENT_CATEGORIES and
-                    len(body) <= self.limits.max_event_body_bytes):
+            if len(body) <= self.limits.max_event_body_bytes:
                 old = db.execute(
                     "SELECT 1 FROM events WHERE server_id=? AND executor_id=? AND session_id=? AND stream_epoch=? AND sequence=?",
                     (event.server_id, event.executor_id, event.session_id,
                      event.stream_epoch, event.sequence)).fetchone()
                 if old is None:
-                    self._recover_normal_storage(db, 
-                        len(body), stage="event_append", possible_effect=True,
-                        operation_id=event.operation_id,
-                        logical_pressure=self._normal_event_quota_full(db, 
-                            event, len(body)),
-                        priority_session=(event.server_id, event.executor_id,
-                                          event.session_id))
+                    self._make_room(db, len(body), stage="event_append", critical=critical,
+                                    event=event, operation_id=event.operation_id)
             db.execute("BEGIN IMMEDIATE")
             try:
                 next_sequence, acked_sequence, compacted_sequence = self._stream(db, event)
@@ -1590,16 +1599,10 @@ class SQLiteJournal(ProcessLaunchStorageMixin):
             raise CoreError("EVENT_INVALID", "event_append")
         critical = event.category in _CRITICAL_EVENT_CATEGORIES
         def _worker_impl(db):
-            if not critical:
-                body_size = len(self._event_body(event))
-                if body_size <= self.limits.max_event_body_bytes:
-                    self._recover_normal_storage(db, 
-                        body_size + 16, stage="event_append",
-                        possible_effect=True, operation_id=event.operation_id,
-                        logical_pressure=self._normal_event_quota_full(db, 
-                            event, body_size + 16),
-                        priority_session=(event.server_id, event.executor_id,
-                                          event.session_id))
+            body_size = len(self._event_body(event))
+            if body_size <= self.limits.max_event_body_bytes:
+                self._make_room(db, body_size + 16, stage="event_append", critical=critical,
+                                event=event, operation_id=event.operation_id)
             db.execute("BEGIN IMMEDIATE")
             try:
                 next_sequence, _, _ = self._stream(db, event)

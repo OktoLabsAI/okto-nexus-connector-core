@@ -4,6 +4,7 @@ The guardian inherits an owner pidfd and a private cancellation pipe before any
 native launch. It is a subreaper before spawning. No periodic ps/PID ancestry
 snapshot is used. stdout/stderr remain the native pipes.
 """
+import contextlib
 import os
 import errno
 from pathlib import Path
@@ -68,14 +69,20 @@ class OwnedLinuxPopen(subprocess.Popen):
             self._proof_fd, proof_write = os.pipe()
             inherited.append(proof_write)
             os.set_blocking(self._proof_fd, False)
-            from .linux_recovery import create_receipt
+            from .linux_recovery import create_receipt, mark_stopped
             self._recovery_container_id, recovery_fd = create_receipt(planned_container)
             inherited.append(recovery_fd)
             helper = str(Path(__file__).with_name("linux_process_guardian.py"))
             command = [sys.executable, "-I", helper, str(owner_fd), str(cancel_read), str(proof_write),
                        str(recovery_fd), *argv]
             kwargs.update(pass_fds=tuple(inherited), close_fds=True, start_new_session=True)
-            super().__init__(command, **kwargs)
+            try:
+                super().__init__(command, **kwargs)
+            except Exception:
+                # No guardian lives that could prove it later.
+                with contextlib.suppress(OSError):
+                    mark_stopped(recovery_fd)
+                raise
         except BaseException:
             self._close_ownership_fds()
             self._release_slot()

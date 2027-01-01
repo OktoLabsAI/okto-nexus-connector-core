@@ -140,6 +140,7 @@ from ..claude_saved_history import ClaudeSavedHistory, observe_claude_saved_hist
 from ..legacy_environment import child_environment
 from .compatibility import claude_version_observation
 
+import contextlib
 import json
 import hashlib
 import queue
@@ -726,14 +727,18 @@ class ClaudeCodeStreamConnector:
         return observe_owned_process(self._proc)
 
     def close(self):
-        self._end()
+        try:
+            self._end()
+        except NativeAdapterError:
+            # Claude does not read, so another write is stuck. Only a kill ends it.
+            self.force_stop()
         if self._proc is not None:
             try:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._termination_requested.set()
-                self._proc.kill()
-                self._proc.wait(timeout=5)
+                self.force_stop()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=5)
             if observe_owned_process(self._proc)["stop_observed"]:
                 return "forced" if self._termination_requested.is_set() else "graceful"
         return "unknown"

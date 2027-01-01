@@ -165,11 +165,6 @@ class OffLoopExecutor:
         with self._cond:
             return 1 if self._work_pending else 0
 
-    def _notify_work(self) -> None:
-        with self._cond:
-            self._work_pending = True
-            self._cond.notify()
-
     def _execute(self, item: tuple) -> None:
         work, future, loop, payload_bytes = item
         try:
@@ -229,6 +224,14 @@ class OffLoopExecutor:
         if self._stop.is_set() or self._finished.is_set():
             raise ExecutorClosed("executor worker has stopped")
 
+    def _accept(self, target: queue.Queue, item: tuple) -> None:
+        # One lock with request_stop: the worker does all that came before it.
+        with self._cond:
+            self._check_open()
+            target.put_nowait(item)
+            self._work_pending = True
+            self._cond.notify()
+
     def submit(self, work: _WORK, *, urgent: bool = False,
                payload_bytes: int = 0) -> "asyncio.Future":
         """Enqueue one complete unit; returns a future on the caller loop."""
@@ -242,12 +245,14 @@ class OffLoopExecutor:
             raise
         item = (work, future, asyncio.get_running_loop(), payload_bytes)
         try:
-            target.put_nowait(item)
+            self._accept(target, item)
         except queue.Full:
             self._release_bytes(payload_bytes)
             raise ExecutorFull(urgent=urgent,
                                bytes_pending=self._bytes_pending) from None
-        self._notify_work()
+        except ExecutorClosed:
+            self._release_bytes(payload_bytes)
+            raise
         return future
 
     def submit_nowait(self, work: _WORK, *, urgent: bool = False,
@@ -258,12 +263,14 @@ class OffLoopExecutor:
         target = self._urgent if urgent else self._normal
         item = (work, None, None, payload_bytes)
         try:
-            target.put_nowait(item)
+            self._accept(target, item)
         except queue.Full:
             self._release_bytes(payload_bytes)
             raise ExecutorFull(urgent=urgent,
                                bytes_pending=self._bytes_pending) from None
-        self._notify_work()
+        except ExecutorClosed:
+            self._release_bytes(payload_bytes)
+            raise
 
     def run_sync(self, work: _WORK, *, timeout: float = 30.0) -> Any:
         """Execute one unit on the worker, blocking the calling thread.
@@ -287,12 +294,16 @@ class OffLoopExecutor:
                 done.set()
 
         item = (wrapped, None, None, 0)
-        try:
-            self._normal.put(item)
-        except queue.Full:
-            raise ExecutorFull(urgent=False, bytes_pending=0) from None
-        self._notify_work()
-        if not done.wait(timeout=timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self._accept(self._normal, item)
+                break
+            except queue.Full:
+                if time.monotonic() >= deadline:
+                    raise ExecutorFull(urgent=False, bytes_pending=0) from None
+                time.sleep(self._idle_poll_seconds)
+        if not done.wait(timeout=max(0.0, deadline - time.monotonic())):
             raise TimeoutError(
                 f"off-loop executor unit did not finish within {timeout}s")
         result, error = outcome[0]
@@ -326,10 +337,12 @@ class OffLoopExecutor:
             return self._bytes_pending
 
     def request_stop(self) -> None:
-        self._stop.set()
         # Wake the worker from the coalesced condition sleep (and any other
-        # waiter) so shutdown never waits for the next item to arrive.
+        # waiter) so shutdown never waits for the next item to arrive. The
+        # flag stays for a worker that has looked, but does not sleep yet.
         with self._cond:
+            self._stop.set()
+            self._work_pending = True
             self._cond.notify_all()
         # Wake any thread blocked in run_sync as well: its work item may
         # already be drained, so the done-latch is what releases it; nothing

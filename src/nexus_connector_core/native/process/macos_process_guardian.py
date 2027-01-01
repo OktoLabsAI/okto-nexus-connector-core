@@ -311,14 +311,23 @@ def terminate_pass(abi, own_pair, exclude, leader, connection, stats, seen,
 
 
 def run(config_path: str) -> int:
-    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
-    # The config carries the sealed native environment; drop it once loaded.
-    with contextlib.suppress(OSError):
-        os.unlink(config_path)
     signal.alarm(STARTUP_ALARM_SECONDS)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     abi = load_abi()
+    # Now, because an update can replace the package before this session ends.
+    from nexus_connector_core.native.process.macos_recovery import mark_stopped
+    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    # It carries the sealed native environment. An owner that gives up removes
+    # it too. Only one of us can, and without it nothing may start.
+    os.unlink(config_path)
+
+    def prove_stopped():
+        # The receipt serves only the next owner. This one gets the proof
+        # on the connection, also when the disk is full.
+        with contextlib.suppress(OSError):
+            mark_stopped(config['receipt_identity'])
+
     token = config['token']
     own_pair = abi.coalition_pair(os.getpid())
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -435,8 +444,7 @@ def run(config_path: str) -> int:
         exitcode = native.wait()
         proof = 'D' if proven and not stats.get('suspect') else 'E'
         if proof == 'D':
-            from nexus_connector_core.native.process.macos_recovery import mark_stopped
-            mark_stopped(config['receipt_identity'])
+            prove_stopped()
         send_frame(connection, dict(
             kind='final', token=token, proof=proof, mode=mode,
             exitcode=exitcode, stats=stats))
@@ -444,19 +452,26 @@ def run(config_path: str) -> int:
     except BaseException as exc:  # noqa: BLE001 - reported to the observer
         # Any failure after the native launch still owns the tree: drain it
         # before reporting, never leak it into the job coalition.
-        if native is not None:
+        if native is None:
+            prove_stopped()  # First, because the message waits for an owner that left.
+        else:
+            proven = False
             with contextlib.suppress(Exception):
-                force_drain(abi, own_pair, {os.getpid()}, stats, seen, watchers)
+                proven = force_drain(abi, own_pair, {os.getpid()}, stats, seen, watchers)
             with contextlib.suppress(Exception):
                 if native.poll() is None:
                     os.kill(native.pid, signal.SIGKILL)
                 native.wait()
+                if proven and not stats.get('suspect'):
+                    prove_stopped()
         with contextlib.suppress(OSError):
             send_frame(connection, dict(
                 kind='error', token=token, stage='guardian',
                 error=type(exc).__name__, detail=str(exc)[:512]))
         return GUARDIAN_FAILED
     finally:
+        if native is None:
+            prove_stopped()  # A refusal starts nothing.
         with contextlib.suppress(OSError):
             connection.close()
         watcher.close()

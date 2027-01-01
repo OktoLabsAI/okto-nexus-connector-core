@@ -63,6 +63,7 @@ from ..codex_thread_configuration import (
 
 from ..legacy_environment import child_environment
 
+import contextlib
 import json
 import hashlib
 import queue
@@ -581,7 +582,8 @@ class _CodexTransport:
                 self._proc.wait(timeout=grace_s)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=grace_s)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=grace_s)
         self._fail_pending("connector closed")
         if not observe_owned_process(self._proc)["stop_observed"]:
             return "unknown"

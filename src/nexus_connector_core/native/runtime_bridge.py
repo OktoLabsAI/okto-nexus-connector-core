@@ -6,6 +6,7 @@ from .adapter_types import RuntimeCommandRejected
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import sys
 import time
@@ -502,6 +503,17 @@ class CopiedAdapterSession:
         await asyncio.to_thread(_guarded_reply)
 
     async def events(self) -> AsyncIterator[RuntimeEvent]:
+        # A read lasts until the next event. In the shared threads of asyncio,
+        # a few quiet sessions would leave no thread for the rest of the host.
+        reader = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="nexus-events")
+        try:
+            async with contextlib.aclosing(self._events(reader)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            reader.shutdown(wait=False, cancel_futures=True)
+
+    async def _events(self, reader: concurrent.futures.Executor) -> AsyncIterator[RuntimeEvent]:
         from .codex_thread_configuration import EVENT_TYPE, METADATA_KEY, redact_observation
 
         metadata = getattr(self._session, 'metadata', {})
@@ -540,7 +552,7 @@ class CopiedAdapterSession:
         else:
             iterator = self._connector.events()
         while True:
-            native = await asyncio.to_thread(_next_event, iterator)
+            native = await asyncio.get_running_loop().run_in_executor(reader, _next_event, iterator)
             if native is None:
                 return
             phase_fn = getattr(self._connector, "delivery_event_phase", None)
@@ -1348,8 +1360,10 @@ class CopiedAdapterFactory:
             if process_launch is None:
                 native_session = await asyncio.to_thread(_guarded_start)
             else:
+                from .process.recovery import prove_never_started
                 native_session = await process_launch.produce(
-                    validate_authority=lambda: _revalidate_launch('launch'), start=_guarded_start)
+                    validate_authority=lambda: _revalidate_launch('launch'), start=_guarded_start,
+                    start_failed=prove_never_started)
             if registered is not None:
                 # Registration alone is not observed support. This handshake
                 # belongs to the loaded connector and cannot be supplied over

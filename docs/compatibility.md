@@ -1,6 +1,9 @@
 # Version and platform compatibility
 
-Current package version `0.0.20` keeps the sessions of a host with many open files: on macOS it lost the guardian of
+Current package version `0.0.21` confirms the stop of a harness in more cases: after a restart of the computer, without
+its receipt file, with a full disk, and when its start failed. On macOS, a harness runs with normal priority. The
+journal removes acknowledged events in a long session, so the session does not end with `JOURNAL_FULL`.
+Version `0.0.20` keeps the sessions of a host with many open files: on macOS it lost the guardian of
 a new session above 1024 of them, and `allow_many_open_files` raises the limit that a terminal gives.
 Version `0.0.19` can start a harness that has the Nexus tools and nothing else (`Launch.only_nexus`).
 This session runs only on the computer of Nexus, so an earlier Connector still understands every request.

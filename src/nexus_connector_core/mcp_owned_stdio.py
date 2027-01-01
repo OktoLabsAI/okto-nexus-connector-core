@@ -1,5 +1,6 @@
 """MCP SDK streams backed by Core's owned process tree, including host death."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 import shutil
@@ -48,11 +49,15 @@ async def owned_stdio(entry, *, cwd, env, owned):
     owned.add(process)
     incoming, read = anyio.create_memory_object_stream(16)
     write, outgoing = anyio.create_memory_object_stream(16)
+    # These calls last until the server speaks. In the shared threads of
+    # asyncio, a few servers would leave no thread for the rest of the host.
+    threads = ThreadPoolExecutor(3, thread_name_prefix='nexus-mcp')
+    loop = asyncio.get_running_loop()
 
     async def receive():
         async with incoming:
             while True:
-                line = await asyncio.to_thread(process.stdout.readline, 1024 * 1024 + 1)
+                line = await loop.run_in_executor(threads, process.stdout.readline, 1024 * 1024 + 1)
                 if not line:
                     return
                 if not line.endswith(b'\n') or len(line) > 1024 * 1024:
@@ -70,13 +75,13 @@ async def owned_stdio(entry, *, cwd, env, owned):
                 payload = message.message.model_dump_json(by_alias=True, exclude_none=True).encode() + b'\n'
                 if len(payload) > 1024 * 1024:
                     raise ValueError('MCP frame exceeds limit')
-                await asyncio.to_thread(process.stdin.write, payload)
-                await asyncio.to_thread(process.stdin.flush)
+                await loop.run_in_executor(threads, process.stdin.write, payload)
+                await loop.run_in_executor(threads, process.stdin.flush)
 
     async def drain():
         # External diagnostics may contain secrets. Drain without retaining or
         # logging them so a full stderr pipe cannot deadlock the MCP server.
-        while await asyncio.to_thread(process.stderr.read, 8192):
+        while await loop.run_in_executor(threads, process.stderr.read, 8192):
             pass
 
     tasks = [asyncio.create_task(fn()) for fn in (receive, send, drain)]
@@ -88,6 +93,7 @@ async def owned_stdio(entry, *, cwd, env, owned):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        threads.shutdown(wait=False)
         for stream in (incoming, read, write, outgoing):
             await stream.aclose()
         for stream in (process.stdin, process.stdout, process.stderr):

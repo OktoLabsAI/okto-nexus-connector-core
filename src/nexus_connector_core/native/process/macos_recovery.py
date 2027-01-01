@@ -70,7 +70,8 @@ def create_receipt(identity):
 
 def mark_stopped(identity):
     """Guardian-only call after the coalition and native leader are reaped."""
-    descriptor = _open_receipt(identity, os.O_WRONLY)
+    # macOS removes files from /tmp after three days, also this one.
+    descriptor = _open_receipt(identity, os.O_WRONLY | os.O_CREAT)
     try:
         if os.fstat(descriptor).st_size != 0:
             raise OSError('Darwin stop receipt is not empty')
@@ -96,6 +97,8 @@ def recover_receipt(identity, *, timeout_seconds=0):
             if (info.st_size == len(_STOPPED)
                     and os.read(descriptor, len(_STOPPED) + 1) == _STOPPED):
                 return 'STOPPED'
+        except FileNotFoundError:
+            pass  # Removed during a long session. The guardian makes it again at the end.
         except OSError:
             return 'UNKNOWN'
         finally:

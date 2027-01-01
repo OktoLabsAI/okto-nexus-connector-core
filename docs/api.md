@@ -1,4 +1,4 @@
-# Core API (`0.0.20`)
+# Core API (`0.0.21`)
 
 ## External participant configuration
 

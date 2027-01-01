@@ -58,7 +58,8 @@ class CapacityRetryWaiter:
                 self._revision, self._observed_at = revision, now
                 self._wake()
             try:
-                await asyncio.wait_for(self._stop.wait(), self._poll_timeout)
+                async with asyncio.timeout(self._poll_timeout):
+                    await self._stop.wait()
             except TimeoutError:
                 pass
 

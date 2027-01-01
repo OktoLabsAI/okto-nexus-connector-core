@@ -58,6 +58,7 @@ def _finite_timing(value: object) -> bool:
         return False
 
 
+_LATE_STOP_POLL_SECONDS = 1.0
 _NATIVE_DECISION_MAX_BYTES = 16 * 1024
 _NATIVE_DECISION_MAX_DEPTH = 64
 
@@ -1221,8 +1222,10 @@ class LocalRuntimeCore(CooperativeDrain, R4LeaseRuntime, CloseRuntimeMixin):
             if received:
                 continue
             async with self._event_changed:
+                # Python 3.11: wait_for loses a cancellation when the wait has just ended.
                 try:
-                    await asyncio.wait_for(self._event_changed.wait(), timeout=0.5)
+                    async with asyncio.timeout(0.5):
+                        await self._event_changed.wait()
                 except TimeoutError:
                     pass
 
@@ -2052,17 +2055,19 @@ class LocalRuntimeCore(CooperativeDrain, R4LeaseRuntime, CloseRuntimeMixin):
         try:
             loop = asyncio.get_running_loop()
             while not binding.closed:
+                # Without this, one call would end every later wait at once,
+                # and this loop would stop the event loop until the deadline.
+                binding.force_awake.clear()
                 deadline = binding.force_deadline
                 if deadline is None:
                     await binding.force_awake.wait()
                     continue
-                now = loop.time()
-                if now >= deadline:
+                if loop.time() >= deadline:
                     break
                 try:
-                    await asyncio.wait_for(binding.force_awake.wait(),
-                                           timeout=deadline - now)
-                except (asyncio.TimeoutError, TimeoutError):
+                    async with asyncio.timeout_at(deadline):
+                        await binding.force_awake.wait()
+                except TimeoutError:
                     break  # the (possibly tightened) deadline arrived
                 # woken: the deadline changed - re-read it
             if binding.closed:
@@ -3171,6 +3176,11 @@ class LocalRuntimeCore(CooperativeDrain, R4LeaseRuntime, CloseRuntimeMixin):
                 await self._bounded_lease_event(
                     session, binding, "core.lease_closed",
                     {"outcome": outcome})
+                # The tree can end later, and nobody else looks for its proof
+                # before the shutdown of this runtime.
+                while not binding.closed:
+                    await asyncio.sleep(_LATE_STOP_POLL_SECONDS)
+                    await self._settle_containment(session, binding, "unknown")
                 return
         except asyncio.CancelledError:
             return
@@ -3267,8 +3277,23 @@ class LocalRuntimeCore(CooperativeDrain, R4LeaseRuntime, CloseRuntimeMixin):
                     reported = "graceful"
                 except BaseException:
                     reported = "unknown"
+        # A request to stop is not the stop. The tree needs a moment to end.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._cleanup_budget_seconds
+        while True:
+            outcome = await self._settle_containment(session, binding, reported)
+            if binding.closed or loop.time() >= deadline:
+                return outcome
+            await asyncio.sleep(.05)
+
+    async def _settle_containment(self, session: SessionKey, binding: _Session,
+                                  reported: str) -> str:
+        """Look once for the stop, and release what it frees."""
+        native = binding.native
+        if native is None:
+            return "unknown"  # A concurrent close has finished this session.
         try:
-            process_state, _ = await binding.native.observe()
+            process_state, _ = await native.observe()
         except Exception:
             process_state = "UNKNOWN"
         if process_state == "STOPPED":

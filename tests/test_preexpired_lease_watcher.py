@@ -39,3 +39,31 @@ def test_watcher_completes_when_lease_was_already_fenced(tmp_path, already_fence
             await runtime.shutdown(ShutdownPolicy(.1, .1))
             journal.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("budget", [5, .05])
+def test_watcher_sees_a_tree_that_ends_after_the_request(tmp_path, monkeypatch, budget):
+    """A real tree needs a moment to end. Its place must become free without a shutdown."""
+    class Slow(ContainNative):
+        async def force_stop(self):
+            self.forced = True
+            asyncio.get_running_loop().call_later(.4, setattr, self, "closed", True)
+
+    async def run():
+        journal = SQLiteJournal(tmp_path / "journal.db")
+        native, clock = Slow(), FakeClock()
+        runtime = _runtime(tmp_path, journal, Factory(native), clock, cleanup_budget_seconds=budget)
+        authority = _context(clock.monotonic() + 10)
+        try:
+            prepared = await runtime.prepare(LaunchIntent("agent", "ws", "codex_app_server"), authority)
+            await runtime.open(OpenOperation("open", "session", "epoch", prepared), authority)
+            binding = runtime._sessions[SessionKey("srv", "exe", "session")]
+            clock.advance(30)
+            await asyncio.wait_for(asyncio.shield(binding.lease_task), 5)
+            assert native.closed and binding.closed and not binding.slot_reserved
+            assert (await journal.owned_slot_state(SessionKey("srv", "exe", "session"))).released
+        finally:
+            await runtime.shutdown(ShutdownPolicy(.1, .1))
+            journal.close()
+    monkeypatch.setattr("nexus_connector_core.runtime._LATE_STOP_POLL_SECONDS", .1, raising=False)
+    asyncio.run(run())

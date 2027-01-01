@@ -148,12 +148,15 @@ reserves; receipts are not
 automatically compacted, so a long-lived session may reach its operation cap.
 A pinned SQLite reader can still grow the WAL; the package does not claim a
 hard filesystem bound.
-Before a new normal operation or event crosses the physical headroom gate,
-or a normal event would exceed its logical byte/row quota, the journal makes
-one bounded attempt to compact already-ACKed event bodies and truncate the
-WAL. Event maintenance prioritizes the pressured session, then its
-Server/executor. Critical events bypass this maintenance delay. A busy reader
-or insufficient eligible data can still result in `JOURNAL_FULL`.
+Before a new operation or event crosses the physical headroom gate, or an
+event would exceed its logical byte/row quota, the journal compacts
+already-ACKed event bodies in a few bounded passes and truncates the WAL.
+Event maintenance prioritizes the pressured session, then its Server/executor.
+Critical work has this maintenance delay only when its own reserve is used.
+The gate does not count the free pages that removed events leave in the
+database file. While a reader holds a WAL that is too large, the journal removes
+nothing, because a removal makes the WAL larger. A busy reader or insufficient
+eligible data can still result in `JOURNAL_FULL`.
 
 New work stops at 80 percent of the event quota, so that running work can
 finish. Before Core refuses new work for this reason, it compacts acknowledged
