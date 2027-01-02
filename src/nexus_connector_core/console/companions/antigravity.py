@@ -44,11 +44,14 @@ from common import (  # noqa: E402
 )
 
 _SERVER = "okto-nexus-agent"
-#: The model sees these at once. It looks up the other Nexus tools when it needs them.
-_FIRST_TOOLS = ("agent_list", "message_create", "inbox_pull", "inbox_history", "handoff_create", "handoff_claim",
-                "handoff_complete", "handoff_reject")
+#: The model sees these at once. It looks up the other Nexus tools when it needs them. Antigravity takes the tools
+#: from Nexus itself, so a name that an earlier Nexus does not have changes nothing: 0.7.2 added ``question_create``.
+_FIRST_TOOLS = ("agent_list", "message_create", "question_create", "inbox_pull", "inbox_history", "handoff_create",
+                "handoff_claim", "handoff_complete", "handoff_reject")
 _IDLE, _WORKING, _ASKS = "idle", "working", "asks"
 _STEP_SECONDS, _FORK_SECONDS = 10.0, 30.0
+#: How long the output of Antigravity can stay open after its end.
+_REST_SECONDS = 2.0
 #: Antigravity gives the same state while it starts and while it asks about the folder.
 _QUESTION_SECONDS = 4.0
 _KEY_SECONDS = 0.4
@@ -423,6 +426,32 @@ def _forget(program: str, conversation: str) -> None:
     shutil.rmtree(os.path.join(_home(), "brain", str(uuid.UUID(conversation))), ignore_errors=True)
 
 
+def _lines(process, request: bytes):
+    """What the program prints until it ends. It can end before it read a long request. Something that it started and
+    left, for example a server, can keep the input and the output open for ever."""
+    os.set_blocking(process.stdin.fileno(), False)
+    data, until = b"", None
+    while until is None or time.monotonic() < until:
+        if until is None and process.poll() is not None:
+            until = time.monotonic() + _REST_SECONDS
+        readable, writable, _ = select.select([process.stdout], [process.stdin] if request else [], [], TICK)
+        if writable:
+            try:
+                request = request[os.write(process.stdin.fileno(), request):]
+            except BrokenPipeError:
+                request = b""
+            if not request:
+                process.stdin.close()
+        if not readable:
+            continue
+        part = os.read(process.stdout.fileno(), 64 * 1024)
+        if not part:
+            break
+        *lines, data = (data + part).split(b"\n")
+        yield from lines
+    yield data
+
+
 def turn(program: str, request: dict, folder: str, watch: Watch) -> int:
     """One request without a terminal, from the input of this program."""
     conversation, started = request["session"], None
@@ -435,13 +464,10 @@ def turn(program: str, request: dict, folder: str, watch: Watch) -> int:
     process = subprocess.Popen(
         [program, "--add-dir", folder, *_settings(request, title=False), "--input-format", "stream-json",
          "--output-format", "stream-json", *request["options"], *(["--conversation", conversation] if conversation else [])],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     result: dict = {}
     try:
-        with contextlib.suppress(BrokenPipeError):
-            process.stdin.write(json.dumps({"event": "user", "message": {"content": sys.stdin.read()}}) + "\n")
-            process.stdin.close()
-        for line in process.stdout:
+        for line in _lines(process, json.dumps({"event": "user", "message": {"content": sys.stdin.read()}}).encode() + b"\n"):
             try:
                 event = json.loads(line)
             except ValueError:

@@ -5,12 +5,14 @@ import json
 import os
 import pathlib
 import re
+import time
 import uuid
 
 import pytest
 import pytest_asyncio
 from console_pair import Pair, install_harness
 
+from nexus_connector_core.console import link as link_module
 from nexus_connector_core.console import machine as machine_module
 from nexus_connector_core.console import remote as remote_module
 from nexus_connector_core.console.errors import CONFLICT, UNREACHABLE, VALIDATION_ERROR, ConsoleError
@@ -317,6 +319,54 @@ async def test_stop_reaches_a_computer_that_was_away(pair):
     await pair.join()
     await asyncio.wait_for(stop, 5)
     assert not pair.machine.busy() and "stopped" in (await answer)["error"][1]
+
+
+async def test_an_answer_of_five_hours_arrives(pair, monkeypatch):
+    loop = asyncio.get_running_loop()
+    answer = asyncio.create_task(pair.nexus.turn("m1-1", launch(pair, session=None, turn=True), "slow question"))
+    async with asyncio.timeout(10):
+        while not await runs(pair):
+            await asyncio.sleep(0.01)
+    now = loop.time
+    monkeypatch.setattr(loop, "time", lambda: now() + 5 * 3600)  # Every clock that runs for it ends now.
+    async with asyncio.timeout(5):
+        await asyncio.gather(*pair.running)  # The connection heard nothing for too long.
+    assert pair.machine.busy() and list(pair.tools.keys.values()) == ["ana"]  # Its tools still have their key.
+    await pair.join()
+    assert (await asyncio.wait_for(answer, 10))["answer"] == "Answer to slow question"
+    assert await runs(pair) == ["slow question"] and not pair.tools.keys
+
+
+async def test_an_answer_outlives_each_wait_of_the_connection(pair, monkeypatch):
+    monkeypatch.setattr(link_module, "PING_SECONDS", 0.05)
+    monkeypatch.setattr(link_module, "SILENT_SECONDS", 0.3)
+    await pair.cut()
+    await pair.join()
+    answer = asyncio.create_task(pair.nexus.turn("m1-1", launch(pair, session=None, turn=True), "slow question"))
+    assert (await asyncio.wait_for(answer, 10))["answer"] == "Answer to slow question"
+    assert sum("now" in message for message in pair.cable.passed) > 20 and not pair.cable.cut
+
+
+async def test_a_stop_that_arrives_together_with_its_question_counts(pair, monkeypatch):
+    saved = pair.machine._saved
+    monkeypatch.setattr(pair.machine, "_saved", lambda turn: time.sleep(0.2) or saved(turn))
+    answer = asyncio.create_task(pair.nexus.turn("m1-1", launch(pair, session=None, turn=True), "endless"))
+    await asyncio.sleep(0)
+    await pair.nexus.turn_stop("m1-1")
+    with pytest.raises(ConsoleError, match="was stopped"):
+        await answer
+    assert not pair.machine.busy() and await runs(pair) == []
+
+
+async def test_nothing_runs_on_after_nexus_wrote_down_its_end(pair):
+    answer = asyncio.create_task(pair.nexus.turn("m1-1", launch(pair, session=None, turn=True), "endless"))
+    async with asyncio.timeout(10):
+        while not await runs(pair):
+            await asyncio.sleep(0.01)
+    answer.cancel()  # Nexus had another reason to give up. It does not say stop.
+    await pair.nexus.turn_taken("m1-1")
+    assert not pair.machine.busy() and not pair.tools.keys
+    assert not list((pair.home / "state" / "answers").iterdir())
 
 
 async def test_two_agents_receive_the_same_file_at_the_same_time(pair, monkeypatch):

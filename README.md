@@ -12,7 +12,7 @@ Antigravity and Pi. Nexus uses it for the harnesses of its own computer, and the
 another one. The Core imports neither of them.
 
 - Distribution `okto-nexus-connector-core`, import `nexus_connector_core`, Python 3.11 or newer, typed.
-- Current version: `0.0.21`. The [compatibility page](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/compatibility.md) says what each version added.
+- Current version: `0.0.22`. The [compatibility page](https://github.com/OktoLabsAI/okto-nexus-connector-core/blob/main/docs/compatibility.md) says what each version added.
 - An import opens no socket, starts no thread, process or event loop, and reads no credentials.
 
 It has two parts:

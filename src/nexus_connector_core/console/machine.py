@@ -25,6 +25,8 @@ from .link import Peer, Wire
 #: Nothing asks for an answer or for a copied file after this time.
 _KEEP_SECONDS = 30 * 24 * 3600
 _TURN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+#: Nexus knows its own stop by this text. An earlier Connector has the same one.
+STOPPED = "The answer was stopped on the other computer."
 #: ``only_nexus`` stays on the computer of Nexus. An earlier Connector would also refuse a name that it does not know.
 _LAUNCH = {item.name for item in fields(Launch)} - {"only_nexus"}
 
@@ -55,6 +57,8 @@ class Machine:
         self.peer = Peer(self._serve, told=self._told, joined=self._tell_terminals, lost=self._end_streams)
         self._answers = Path(home) / "answers"
         self._turns: dict[str, asyncio.Task] = {}
+        #: Nexus asked for them and did not stop them since.
+        self._wanted: set[str] = set()
         self._streams: dict[int, asyncio.Task] = {}
         self._operations = {
             "harnesses": self.host.harnesses, "models": self.host.models, "folders": self.host.folders,
@@ -161,6 +165,7 @@ class Machine:
         Without a launch, Nexus only asks for one that it may have started before."""
         running = self._turns.get(turn)
         if running is None:
+            self._wanted.add(turn)
             started, answer = await asyncio.to_thread(self._saved, turn)
             running = self._turns.get(turn)
             if running is None and answer is not None:
@@ -170,30 +175,36 @@ class Machine:
             if running is None and launch is None:
                 raise ConsoleError(NOT_FOUND, "This answer did not start here.")
             if running is None:
+                if turn not in self._wanted:  # The stop came together with the question.
+                    raise ConsoleError(CONFLICT, STOPPED)
                 self._check_accepts()
                 running = self._turns[turn] = asyncio.create_task(self._run_turn(turn, read_launch(launch), prompt),
                                                                   name="console-turn")
         return await asyncio.shield(running)
 
     async def _run_turn(self, turn: str, launch: Launch, prompt: str) -> dict[str, Any]:
-        await asyncio.to_thread(self._write, turn, None)
         try:
+            await asyncio.to_thread(self._write, turn, None)
             answer = await self.host.run_turn(launch, prompt)
         except ConsoleError as error:
             answer = {"session": None, "error": [error.code, error.message, error.details]}
         except asyncio.CancelledError:
-            answer = {"session": None, "error": [CONFLICT, "The answer was stopped on the other computer.", {}]}
+            answer = {"session": None, "error": [CONFLICT, STOPPED, {}]}
         await asyncio.to_thread(self._write, turn, answer)
         return answer
 
     async def _turn_taken(self, turn: str) -> None:
+        """Nexus wrote down its end. One that still runs would do so for nobody, and nobody could stop it."""
+        await self._turn_stop(turn)
         self._turns.pop(turn, None)
         with contextlib.suppress(OSError):
             self._answer_file(turn).unlink()
 
     async def _turn_stop(self, turn: str) -> None:
+        self._wanted.discard(turn)
         running = self._turns.get(turn)
         if running is not None and not running.done():
+            await asyncio.sleep(0)  # One that did not begin yet could not say that it was stopped.
             running.cancel()
             await asyncio.wait({running})
 
