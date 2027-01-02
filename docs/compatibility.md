@@ -1,5 +1,9 @@
 # Version and platform compatibility
 
+Version `0.0.22` has no time limit for an answer without a terminal. It ends with its harness, also when a program that
+the harness started still runs, or when its host stops it. Before, it ended after 30 minutes. The connection between two
+computers did not change: an earlier Connector works with this version and keeps its limit of 30 minutes.
+
 Current package version `0.0.21` confirms the stop of a harness in more cases: after a restart of the computer, without
 its receipt file, with a full disk, and when its start failed. On macOS, a harness runs with normal priority. The
 journal removes acknowledged events in a long session, so the session does not end with `JOURNAL_FULL`.
